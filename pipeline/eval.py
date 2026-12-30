@@ -63,23 +63,42 @@ def polygon_iou(poly1: np.ndarray, poly2: np.ndarray) -> float:
         return 0.0
 
 
+def _covered_by(pred: np.ndarray, region: np.ndarray) -> float:
+    """Fraction of the prediction's area lying inside `region`."""
+    try:
+        p = ShapelyPoly(pred).buffer(0)
+        r = ShapelyPoly(region).buffer(0)
+        return p.intersection(r).area / p.area if p.area > 1e-10 else 0.0
+    except Exception:
+        return 0.0
+
+
 def evaluate_instance_metrics(
     all_preds: List[np.ndarray],
     all_gts: List[np.ndarray],
     iou_threshold: float = 0.5,
+    all_ignores: Optional[List[np.ndarray]] = None,
 ) -> Dict[str, float]:
     """
-    Matches predictions to ground truth polygons greedily per image.
+    Matches predictions to ground truth polygons greedily per image. Unmatched
+    predictions lying mostly in an ignore region are not counted as false positives.
     Returns precision, recall, f1, tp, fp, fn.
     """
     tp = fp = fn = 0
 
-    for preds, gts in zip(all_preds, all_gts):
+    if all_ignores is None:
+        all_ignores = [[]] * len(all_preds)
+
+    def false_positives(preds, matched, ignores) -> int:
+        return sum(1 for i, p in enumerate(preds)
+                   if i not in matched and not any(_covered_by(p, g) > 0.5 for g in ignores))
+
+    for preds, gts, ignores in zip(all_preds, all_gts, all_ignores):
         num_preds = len(preds)
         num_gts   = len(gts)
 
         if num_gts == 0:
-            fp += num_preds
+            fp += false_positives(preds, set(), ignores)
             continue
         if num_preds == 0:
             fn += num_gts
@@ -105,7 +124,7 @@ def evaluate_instance_metrics(
 
         current_tp = len(matched_gt)
         tp += current_tp
-        fp += num_preds - current_tp
+        fp += false_positives(preds, matched_pred, ignores)
         fn += num_gts - current_tp
 
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
@@ -174,6 +193,68 @@ def evaluate_area_metric(
 
 
 @torch.no_grad()
+def _collect_predictions(model: nn.Module, loader: Any, device: torch.device,
+                         min_score: float) -> list:
+    """Runs inference once. Returns (scores, polygons, gts, ignores) per image."""
+    model.eval()
+    use_amp = device.type == "cuda"
+    cached = []
+    for images, targets in loader:
+        images = images.to(device, dtype=torch.float32, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.float16):
+            outputs = model(images)
+        scores = torch.sigmoid(outputs["pred_logits"][:, :, 0].float()).cpu().numpy()
+        coords = outputs["pred_coords"].float().cpu().numpy()
+
+        for b, t in enumerate(targets):
+            keep = scores[b] > min_score
+            gts = t["polygons"][t["valid_mask"]].numpy()
+            ignores = (t["ignore_polygons"][t["ignore_mask"]].numpy()
+                       if "ignore_mask" in t else gts[:0])
+            cached.append((scores[b][keep], coords[b][keep], gts, ignores))
+    return cached
+
+
+def _sweep(cached: list, thresholds: List[float], iou_threshold: float) -> List[dict]:
+    """Instance metrics at every threshold, computing each polygon IoU only once."""
+    results = []
+    prepared = []
+    for scores, polys, gts, ignores in cached:
+        iou = np.array([[polygon_iou(p, g) for g in gts] for p in polys],
+                       dtype=np.float32).reshape(len(polys), len(gts))
+        ignored = np.array([any(_covered_by(p, r) > 0.5 for r in ignores) for p in polys],
+                           dtype=bool)
+        prepared.append((scores, iou, ignored, len(gts)))
+
+    for thr in thresholds:
+        tp = fp = fn = 0
+        for scores, iou, ignored, num_gts in prepared:
+            idx = np.nonzero(scores > thr)[0]
+            sub = iou[idx]
+            used_p, used_g = set(), set()
+            if sub.size:
+                for flat in np.argsort(-sub, axis=None):
+                    i, j = np.unravel_index(flat, sub.shape)
+                    if sub[i, j] < iou_threshold:
+                        break
+                    if i not in used_p and j not in used_g:
+                        used_p.add(i)
+                        used_g.add(j)
+            tp += len(used_g)
+            fn += num_gts - len(used_g)
+            fp += sum(1 for i, q in enumerate(idx) if i not in used_p and not ignored[q])
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        results.append({"precision": precision, "recall": recall, "f1": f1,
+                        "tp": tp, "fp": fp, "fn": fn, "threshold": float(thr)})
+    return results
+
+
+DEFAULT_THRESHOLDS = [round(float(t), 2) for t in np.arange(0.10, 0.71, 0.05)]
+
+
+@torch.no_grad()
 def sweep_confidence_thresholds(
     model: nn.Module,
     loader: Any,
@@ -181,56 +262,11 @@ def sweep_confidence_thresholds(
     thresholds: Optional[List[float]] = None,
     iou_threshold: float = 0.5,
 ) -> Dict[str, Any]:
-    """
-    Caches model predictions once with AMP acceleration and sweeps confidence thresholds.
-    """
-    if thresholds is None:
-        thresholds = [round(t, 2) for t in np.arange(0.05, 0.96, 0.05)]
-
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    model.eval()
-    cached = []
-    use_amp = device.type == "cuda"
-
-    print("Caching predictions for confidence sweep...")
-    for images, targets in tqdm(loader, desc="Eval Cache", leave=False):
-        images = images.to(device, dtype=torch.float32, non_blocking=True)
-        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.float16):
-            outputs = model(images)
-            scores = torch.sigmoid(outputs["pred_logits"][:, :, 0]).cpu().numpy()
-            coords = outputs["pred_coords"].cpu().numpy()
-
-        for b in range(len(targets)):
-            vm = targets[b]["valid_mask"].cpu().numpy()
-            gts = targets[b]["polygons"].cpu().numpy()[vm]
-            cached.append((scores[b], coords[b], gts))
-
-    best = {"f1": -1.0, "threshold": 0.3}
-    all_results = []
-
-    for thr in thresholds:
-        all_preds, all_gts = [], []
-        for sc, co, gts in cached:
-            keep = sc > thr
-            all_preds.append(co[keep])
-            all_gts.append(gts)
-
-        m = evaluate_instance_metrics(all_preds, all_gts, iou_threshold=iou_threshold)
-        m["threshold"] = thr
-        all_results.append(m)
-
-        if m["f1"] > best["f1"]:
-            best = m
-
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    return {
-        "best": best,
-        "all": all_results,
-    }
+    """Runs inference once and sweeps the confidence threshold."""
+    thresholds = thresholds or DEFAULT_THRESHOLDS
+    cached = _collect_predictions(model, loader, device, min(thresholds))
+    results = _sweep(cached, thresholds, iou_threshold)
+    return {"best": max(results, key=lambda r: r["f1"]), "all": results}
 
 
 @torch.no_grad()
@@ -238,64 +274,32 @@ def evaluate_model(
     model: nn.Module,
     loader: Any,
     device: torch.device,
-    conf_thresh: float = 0.3,
+    conf_thresh: Optional[float] = None,
     iou_thresh: float = 0.5,
     render_size: int = 256,
 ) -> Dict[str, float]:
     """
-    Runs unified, AMP-accelerated evaluation: instance metrics + paper area metric in a single pass.
+    Instance P/R/F1 and the paper's pixel-area metric in one inference pass.
+    With conf_thresh=None the best-F1 threshold is chosen (use this on validation,
+    then pass that value explicitly for the test split).
     """
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    thresholds = DEFAULT_THRESHOLDS if conf_thresh is None else [conf_thresh]
+    cached = _collect_predictions(model, loader, device, min(thresholds))
+    best = max(_sweep(cached, thresholds, iou_thresh), key=lambda r: r["f1"])
 
-    model.eval()
-    all_preds, all_gts = [], []
     inter, pred_area, gt_area = 0.0, 0.0, 0.0
-
-    use_amp = device.type == "cuda"
-    for images, targets in loader:
-        images = images.to(device, dtype=torch.float32, non_blocking=True)
-        with torch.amp.autocast("cuda", enabled=use_amp, dtype=torch.float16):
-            outputs = model(images)
-            scores = torch.sigmoid(outputs["pred_logits"][:, :, 0]).cpu().numpy()
-            coords = outputs["pred_coords"].cpu().numpy()
-
-        for b in range(len(targets)):
-            keep = scores[b] > conf_thresh
-            preds_b = coords[b][keep]
-            vm = targets[b]["valid_mask"].cpu().numpy()
-            gts_b = targets[b]["polygons"].cpu().numpy()[vm]
-
-            all_preds.append(preds_b)
-            all_gts.append(gts_b)
-
-            pm = np.zeros((render_size, render_size), np.uint8)
-            gm = np.zeros((render_size, render_size), np.uint8)
-
-            for poly in preds_b:
-                pts = (poly * render_size).astype(np.int32)
-                cv2.fillPoly(pm, [pts], 1)
-
-            for poly in gts_b:
-                pts = (poly * render_size).astype(np.int32)
-                cv2.fillPoly(gm, [pts], 1)
-
-            inter += float((pm & gm).sum())
-            pred_area += float(pm.sum())
-            gt_area += float(gm.sum())
-
-    inst_metrics = evaluate_instance_metrics(all_preds, all_gts, iou_threshold=iou_thresh)
+    for scores, polys, gts, ignores in cached:
+        pm, gm, im = (np.zeros((render_size, render_size), np.uint8) for _ in range(3))
+        for canvas, items in ((pm, polys[scores > best["threshold"]]), (gm, gts), (im, ignores)):
+            for poly in items:
+                cv2.fillPoly(canvas, [(poly * render_size).astype(np.int32)], 1)
+        pm = pm & (1 - (im & (1 - gm)))
+        inter += float((pm & gm).sum())
+        pred_area += float(pm.sum())
+        gt_area += float(gm.sum())
 
     P = inter / (pred_area + 1e-9)
     R = inter / (gt_area + 1e-9)
     F = 2 * P * R / (P + R + 1e-9) if (P + R) > 0 else 0.0
 
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
-    return {
-        **inst_metrics,
-        "area_precision": float(P),
-        "area_recall": float(R),
-        "area_f1": float(F),
-    }
+    return {**best, "area_precision": float(P), "area_recall": float(R), "area_f1": float(F)}

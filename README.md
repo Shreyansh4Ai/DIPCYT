@@ -18,6 +18,7 @@ The repository includes:
 - Mixed-precision training
 - Automatic GPU memory probing
 - Checkpointing and resume support
+- Multi-GPU training and a self-contained Kaggle notebook
 - Optuna hyperparameter optimization
 - Polygon IoU and area-overlap evaluation
 - A unified command-line interface
@@ -46,7 +47,7 @@ DIPCYT-X40s represents each scene-text instance with six contour points. The poi
 
 ### 1. Multi-scale polygon detection
 
-The model uses four detection heads operating on different feature resolutions. Each head contains learnable Transformer queries and predicts:
+The model uses four detection heads operating at strides 8, 16, 32, and 64. Each head selects its Transformer queries from the best-scoring feature cells and predicts:
 
 - Text confidence
 - Six polygon vertices
@@ -56,7 +57,7 @@ The multi-scale design allows the system to handle text instances with different
 
 ### 2. Partial convolution feature extraction
 
-Partial convolution is integrated into the YOLOv5-inspired backbone. The layer uses valid-region information while extracting features, making it well suited to scenes containing:
+Partial convolution replaces the first two downsampling convolutions of the YOLOv5s backbone. The layer uses valid-region information while extracting features, making it well suited to scenes containing:
 
 - Occlusion
 - Missing visual information
@@ -91,9 +92,8 @@ The training system is designed for reliable, long-running experiments. It inclu
 - Mixed-precision training
 - Gradient scaling
 - Gradient clipping
-- OOM recovery
-- Checkpoint retention
-- Resume-from-checkpoint support
+- Multi-GPU training with DistributedDataParallel
+- Automatic resume and an optional time budget
 - Validation logging
 
 ---
@@ -123,11 +123,11 @@ FPCBAM-enhanced PANet/FPN
         |
         v
 Four Transformer polygon heads
-  Learnable queries
   Two-dimensional positional encoding
   Transformer encoder
-  Transformer decoder
-  Anchor-relative polygon regression
+  Query selection from the best-scoring cells
+  Transformer decoder with local feature sampling
+  Layer-by-layer polygon refinement
   Text confidence prediction
         |
         v
@@ -152,11 +152,11 @@ Polygon detections
 
 ## Backbone
 
-The backbone is implemented in `pipeline/model.py` and follows a YOLOv5-inspired design with Transformer enhancements.
+The backbone is implemented in `pipeline/model.py` and is the YOLOv5s backbone with partial convolution and an added Transformer block. All YOLOv5s layers (0-9) load their pretrained COCO weights, including BatchNorm statistics, which stay frozen. Only C3TR starts from random weights. Outputs have strides 8, 16, and 32.
 
 ### Focus layer
 
-The Focus layer performs space-to-depth rearrangement. It reduces spatial resolution while increasing the channel representation, allowing the network to process local neighborhoods efficiently.
+The Focus layer performs space-to-depth rearrangement. It reduces spatial resolution while increasing the channel representation, allowing the network to process local neighborhoods efficiently. With the 3 x 3 convolution that follows, it is mathematically equivalent to the 6 x 6 stem of YOLOv5 v6+, so the pretrained stem weights are rearranged and loaded exactly.
 
 ### Partial convolution blocks
 
@@ -164,8 +164,8 @@ Each partial convolution block:
 
 1. Receives image features and an optional validity mask.
 2. Computes a convolution over valid feature regions.
-3. Normalizes the response according to the active mask.
-4. Applies GroupNorm and SiLU activation.
+3. Rescales the response by `sum(1) / sum(M)`, as in Eq. 1 of the paper.
+4. Applies normalization and SiLU activation.
 
 When no explicit mask is supplied, the implementation uses an all-valid mask, so the layer remains compatible with ordinary image inputs.
 
@@ -179,13 +179,14 @@ The SPPF module uses repeated max pooling to provide multiple receptive-field si
 
 ### C3TR
 
-C3TR replaces part of the conventional convolutional bottleneck with Transformer encoder layers:
+C3TR adds Transformer encoder layers after SPPF:
 
 1. Spatial features are converted into tokens.
 2. Multi-head self-attention models relationships between locations.
 3. Feed-forward layers transform the token features.
 4. The tokens are restored to a spatial feature map.
 5. Transformer and convolutional paths are fused.
+6. The result is added to the input through a small learnable scale, so pretrained features are almost unchanged at the start of training.
 
 ---
 
@@ -250,41 +251,44 @@ Regular and shifted windows allow neighboring regions to exchange information wi
 
 ## Transformer Polygon Heads
 
-Each detection head is a DETR-style Transformer module.
-
-The production configuration uses:
+Each detection head is a DETR-style Transformer module. The default configuration uses:
 
 ```text
-Detection heads: 4
-Queries per head: 32
-Total queries: 128
+Detection heads: 4 (strides 8, 16, 32, 64)
+Queries per head: 64
+Total queries: 256
 Polygon points: 6
-Decoder layers: 6
+Encoder layers per head: 0, 1, 2, 2
+Decoder layers: 3
 Attention heads: 8
 Feed-forward dimension: 1024
 ```
 
-### Query embeddings
-
-Each head contains learnable query embeddings. A query represents a possible text instance and attends to the encoded feature map.
-
 ### Two-dimensional positional encoding
 
-The feature map receives sinusoidal positional information before being passed into the Transformer encoder. This preserves the spatial meaning of each token.
+The feature map receives sinusoidal positional information before entering the Transformer encoder. This preserves the spatial meaning of each token.
 
-### Reference-point polygon regression
+### Query selection
 
-Each query contains learnable reference polygon points. The model predicts a bounded offset from those references:
+Every feature cell scores itself as text and proposes a polygon. The best-scoring cells become the decoder queries, so each query starts close to a possible text instance.
+
+### Polygon refinement
+
+Each decoder layer combines global cross-attention with features sampled at the vertices and center of the current polygon, then predicts a correction in logit space:
 
 ```text
-predicted point = reference point + learned offset
+refined polygon = sigmoid(logit(current polygon) + predicted offset)
 ```
 
-The result is clamped to normalized image coordinates.
+Global attention alone left queries a few pixels off target, which is enough to miss IoU 0.5 on small words.
 
 ### Confidence prediction
 
-The confidence head predicts whether each query corresponds to text. The initial confidence bias is negative, allowing the model to begin with conservative predictions while the localization heads learn.
+The confidence head predicts whether each query corresponds to text. The initial confidence bias is negative, so the model begins with conservative predictions.
+
+### Differences from the paper
+
+Query selection and local feature sampling are additions of this project; the paper does not describe them. The paper also does not specify how the partial-convolution mask is obtained, so an all-valid mask is used.
 
 ---
 
@@ -299,7 +303,8 @@ The default dataset is COCO-Text v2 paired with COCO 2014 images.
 The loader:
 
 - Reads COCO-Text annotations.
-- Keeps legible text annotations.
+- Uses legible text of at least 8 pixels (at 640 x 640) as training targets.
+- Marks illegible, smaller, or mostly cropped-out text as ignore regions, which are neither rewarded nor penalized.
 - Builds a compact annotation cache.
 - Loads polygons or masks when available.
 - Falls back to bounding boxes when polygon data is unavailable.
@@ -314,9 +319,9 @@ Equivalent polygons can have different point orderings. To make matching and coo
 - Selects a deterministic starting vertex.
 - Rotates the contour sequence into canonical order.
 
-### Arc-length resampling
+### Six-point conversion
 
-Polygon contours are uniformly resampled along their perimeter. This distributes the six points around the text boundary rather than selecting arbitrary annotation vertices.
+Annotations are converted to a fixed vertex order: top-left, top-middle, top-right, bottom-right, bottom-middle, bottom-left. The corners are always preserved, because uniform resampling along the perimeter would cut them off and shrink the ground truth.
 
 ### Batch collation
 
@@ -337,6 +342,8 @@ Interpolation: bilinear
 Normalization: ImageNet mean and standard deviation
 ```
 
+The model converts its input back to the `[0, 1]` range that the pretrained YOLOv5s backbone expects. An unreadable image raises an error instead of being replaced by a black frame.
+
 ### Augmentation
 
 The training pipeline supports:
@@ -350,7 +357,7 @@ The training pipeline supports:
 Default values:
 
 ```text
-Scale range: 0.7 to 1.3
+Scale range: 0.5 to 2.0
 Horizontal flip probability: 0.5
 Rotation range: +/-10 degrees
 Color jitter probability: 0.5
@@ -383,11 +390,15 @@ The GIoU term uses polygon-derived bounding boxes to provide a spatial-overlap s
 
 ### Focal confidence loss
 
-The focal confidence term handles the imbalance between positive text queries and the much larger number of negative queries. Positive and negative contributions are normalized independently.
+The focal confidence term handles the imbalance between positive text queries and the much larger number of negative queries. It is normalized by the number of matched text instances, and queries inside ignore regions are excluded.
 
 ### Shape regularization
 
-The shape term encourages stable polygon geometry by discouraging degenerate, self-intersecting, or poorly formed predictions.
+The shape term is a differentiable convexity penalty that discourages self-intersecting polygons.
+
+### Deep supervision
+
+The same loss is applied to every decoder layer and to the per-cell proposals.
 
 ### Multi-scale matching
 
@@ -401,6 +412,7 @@ Ground-truth polygons are assigned to a detection scale using normalized size bu
 
 The Hungarian assignment cost combines:
 
+- Classification cost
 - Center distance
 - Size difference
 - GIoU cost
@@ -427,25 +439,23 @@ Gradient accumulation allows the project to reach a larger effective batch size 
 
 ### Backbone scheduling
 
-The production configuration freezes the backbone until epoch 2 and then enables end-to-end training. This provides a short stabilization phase for the detection heads and feature pyramid.
+The pretrained backbone trains with 0.1 times the base learning rate. It can also be frozen for the first epochs with `backbone_unfreeze_epoch`. The schedule is a linear warm-up followed by cosine decay.
+
+### Multi-GPU training
+
+Launching with `torchrun` enables DistributedDataParallel. The batch size in the configuration is per GPU.
 
 ### Checkpointing
 
-Checkpoints store:
+Every run writes to the checkpoint directory:
 
-- Model parameters
-- Optimizer state
-- Scheduler state
-- AMP scaler state
-- Epoch number
-- Training step
-- Validation score metadata
+| File | Contents |
+|---|---|
+| `last.pth` | Full training state (model, optimizer, scheduler, AMP scaler, epoch), used to resume |
+| `best_model.pth` | Weights with the highest validation F1, and their confidence threshold |
+| `history.csv` | Loss and validation metrics per epoch |
 
-The best checkpoint from a training run is saved as:
-
-```text
-checkpoints/best_model.pth
-```
+`--resume auto` continues from `last.pth`. Setting `max_hours` stops training cleanly between epochs before a session limit. Do not change the number of epochs or the batch size when resuming, because the learning-rate schedule depends on them.
 
 ### Logging
 
@@ -492,24 +502,7 @@ The exported configuration is stored in:
 optuna_results/best_params.yaml
 ```
 
-The production configuration generated from the search includes:
-
-```text
-Optimizer: AdamW
-Learning rate: 2.284455685002053e-05
-Weight decay: 0.0007128188058401369
-Scheduler: cosine
-Warmup steps: 160
-FPCBAM reduction ratio: 32
-Focal alpha: 0.26652243238366186
-Focal gamma: 0.7697285674832611
-GIoU loss weight: 0.6414313355903041
-Shape loss weight: 1.9455901926649632
-Center matching cost: 3.82920382968694
-Size matching cost: 2.6411393175905733
-GIoU matching cost: 4.584049132667419
-Backbone unfreeze epoch: 2
-```
+`production_config.yaml` and `extended_config.yaml` hold parameters found with an earlier version of the pipeline. That version had errors that made the search results unreliable, so these files are kept only for reference. Use `default_config.yaml` or `kaggle_config.yaml`.
 
 ---
 
@@ -537,6 +530,8 @@ Predictions are greedily matched to ground truth using polygon IoU. The evaluato
 - False positives
 - False negatives
 
+Predictions inside ignore regions are not counted as false positives.
+
 ### Raster area-overlap metrics
 
 The project also computes pixel-area metrics:
@@ -549,7 +544,7 @@ Area F1        = harmonic mean of area precision and area recall
 
 ### Confidence threshold sweep
 
-The sweep command evaluates multiple confidence thresholds and identifies the strongest operating point for F1.
+The sweep command evaluates multiple confidence thresholds and identifies the strongest operating point for F1. During training the threshold is chosen on the validation split; the Kaggle notebook then reuses it on the test split.
 
 ---
 
@@ -565,7 +560,7 @@ cocotext.v2.json
 The annotation loader automatically creates:
 
 ```text
-cocotext_compact.pkl
+cocotext_compact_v2.pkl
 ```
 
 Large datasets, checkpoints, and generated outputs are excluded from Git tracking through `.gitignore`.
@@ -600,28 +595,39 @@ For GPU training, install the PyTorch build that matches your CUDA environment u
 
 ## Usage
 
+### Train on Kaggle
+
+`kaggle_train.ipynb` is self-contained and does not need this repository to be cloned.
+
+1. Upload the notebook to Kaggle.
+2. Select the **GPU T4 x2** accelerator and turn Internet on.
+3. Add the `sauravchat/mscoco2014` dataset as input.
+4. Choose **Save Version**, then **Save & Run All**.
+
+The notebook first checks that the model can memorize eight images, then trains on all GPUs and reports test metrics. Training stops after about 11 hours. To continue, add the output of the previous version as an input and run again.
+
+The notebook is generated. After changing `pipeline/` or `kaggle_config.yaml`, rebuild it with:
+
+```bash
+python make_kaggle_notebook.py
+```
+
 ### Train the model
 
 ```bash
-python run.py train --config production_config.yaml
+python run.py train --config default_config.yaml
+```
+
+With several GPUs on Linux:
+
+```bash
+torchrun --standalone --nproc_per_node=2 -m pipeline.train --config default_config.yaml
 ```
 
 ### Resume training
 
-#### Windows
-
-```powershell
-python run.py train `
-  --config extended_config.yaml `
-  --resume checkpoints\best_model.pth
-```
-
-#### Linux or macOS
-
 ```bash
-python run.py train \
-  --config extended_config.yaml \
-  --resume checkpoints/best_model.pth
+python run.py train --config default_config.yaml --resume auto
 ```
 
 ### Evaluate a checkpoint
@@ -629,9 +635,8 @@ python run.py train \
 ```bash
 python run.py eval \
   --checkpoint checkpoints/best_model.pth \
-  --config production_config.yaml \
-  --split val \
-  --conf-thresh 0.3
+  --config default_config.yaml \
+  --split val
 ```
 
 ### Find the best confidence threshold
@@ -639,7 +644,7 @@ python run.py eval \
 ```bash
 python run.py sweep \
   --checkpoint checkpoints/best_model.pth \
-  --config production_config.yaml \
+  --config default_config.yaml \
   --split val
 ```
 
@@ -669,6 +674,9 @@ python run.py optuna \
 │   ├── pretrained.py
 │   └── optuna_search.py
 ├── run.py
+├── kaggle_train.ipynb
+├── kaggle_config.yaml
+├── make_kaggle_notebook.py
 ├── default_config.yaml
 ├── production_config.yaml
 ├── extended_config.yaml
@@ -690,10 +698,10 @@ python run.py optuna \
 | `pipeline/model.py` | Backbone, FPCBAM, PANet, Swin blocks, polygon heads |
 | `pipeline/dataset.py` | Annotation loading, polygon processing, augmentation, loaders |
 | `pipeline/losses.py` | Hungarian assignment and composite polygon loss |
-| `pipeline/train.py` | Production training, AMP, checkpoints, logging |
+| `pipeline/train.py` | Single- and multi-GPU training, AMP, checkpoints, logging |
 | `pipeline/eval.py` | Polygon IoU, instance metrics, raster metrics |
 | `pipeline/config.py` | Typed configuration dataclasses and YAML serialization |
-| `pipeline/pretrained.py` | Compatible YOLOv5 weight transfer |
+| `pipeline/pretrained.py` | YOLOv5s backbone weight loading |
 | `pipeline/optuna_search.py` | Optuna sampler, pruner, and parameter export |
 | `run.py` | Unified training, evaluation, sweep, and HPO CLI |
 
@@ -714,6 +722,16 @@ This repository contains a complete and runnable software pipeline for the DIPCY
 - Evaluation
 - Confidence-threshold sweeps
 - Hyperparameter search
+
+### Verification so far
+
+- Backbone features match the original YOLOv5s to within 5e-6, away from image borders.
+- The model reaches F1 0.885 (27 of 30 words) when overfitting eight COCO-Text images, scored on those same images. This shows that the pipeline can learn; it is not a benchmark result.
+- Training, stopping on the time budget, resuming, and evaluation were tested on a small subset with one GPU.
+
+A full COCO-Text training run with the current model has not been completed yet, so no benchmark scores are reported. Checkpoints from earlier versions are not compatible with the current model.
+
+The paper reports a pixel-area metric, which is not directly comparable to instance F1 at IoU 0.5. This project reports both.
 
 The research implementation is still under active development. The repository should therefore be understood as a complete pipeline and implementation foundation, not as a claim that the original paper has been fully reproduced or that all final experiments have been completed.
 
@@ -739,9 +757,8 @@ Reproducibility features include:
 The main configuration files are:
 
 ```text
-default_config.yaml
-production_config.yaml
-extended_config.yaml
+default_config.yaml      local training
+kaggle_config.yaml       Kaggle training
 ```
 
 ---

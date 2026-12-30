@@ -6,18 +6,16 @@ Implements:
      - Input resolution: 640 × 640 [PDF Sec 4.2: 'All images are reshaped to 640 × 640']
      - Interpolation: Bilinear (cv2.INTER_LINEAR)
      - Normalization: ImageNet standard mean [0.485, 0.456, 0.406] and std [0.229, 0.224, 0.225]
-     - 6-Point Contour Resampling [PDF Sec 3.3: 'six nodes to support polygonal predictions']
+     - 6-Point Polygons, corners preserved [PDF Sec 3.3: 'six nodes to support polygonal predictions']
      - Polygon Canonicalisation: Clockwise winding + top-left-most vertex start
-     - Minimum Bounding Box Filter: 26px threshold to eliminate unresolvable stride-40 noise.
   2. Augmentation Policy:
      - [ASSUMPTION]: The PDF specifies model configurations follow TPH-YOLOv5++ [11],
        pre-training on COCO and fine-tuning. For exact parameters not listed in the PDF,
        we default to standard COCO-Text / YOLO augmentations (scale crop 0.7-1.3,
        horizontal flip p=0.5, rotation ±10°, HSV color jitter, Gaussian blur).
-  3. Single-GPU Laptop Dataloader Safety:
-     - CPU core-aware worker count (capped at 4 to prevent thrashing)
-     - persistent_workers=True to avoid sub-process respawn stalls
-     - Deterministic worker seeding + PyTorch Generator.
+  3. Legible text of at least min_box_pixels is a target. Illegible, tiny or mostly
+     cropped-out text becomes an "ignore" region: neither rewarded nor penalised.
+  4. Missing images raise instead of being replaced by black frames.
 """
 
 from __future__ import annotations
@@ -31,7 +29,7 @@ from typing import Dict, List, Optional, Tuple, Any
 
 import numpy as np
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, DistributedSampler
 
 from .config import Config, DataConfig, HardwareConfig, TrainConfig
 
@@ -83,6 +81,42 @@ def _resample_polygon(pts: np.ndarray, n: int) -> np.ndarray:
     return np.asarray(out, dtype=np.float32)
 
 
+def _to_text_polygon(poly: np.ndarray, num_points: int) -> np.ndarray:
+    """
+    Converts an annotation polygon to `num_points` vertices in a fixed order:
+    clockwise from the top-left corner, with the top and bottom edges subdivided.
+    For 6 points: TL, top-mid, TR, BR, bottom-mid, BL. Corners are always kept
+    (plain arc-length resampling cuts them off and shrinks the ground truth).
+    """
+    poly = _canonicalize_polygon(poly)
+    n = len(poly)
+    idx = None
+    if n == 4:
+        idx = [0, 1, 2, 3]
+    elif n > 4:
+        lo, hi = poly.min(0), poly.max(0)
+        corners = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]])
+        found = [int(np.argmin(((poly - c) ** 2).sum(1))) for c in corners]
+        start = found[0]
+        rel = [(i - start) % n for i in found]
+        if rel == sorted(rel) and len(set(rel)) == 4:
+            poly = np.roll(poly, -start, axis=0)
+            idx = rel
+    if idx is None or num_points < 4:
+        return _resample_polygon(poly, num_points)
+
+    def chain(a: int, b: int, count: int) -> np.ndarray:
+        pts = poly[a:b + 1]
+        seg = np.sqrt(((pts[1:] - pts[:-1]) ** 2).sum(1))
+        cum = np.concatenate([[0.0], np.cumsum(seg)])
+        t = np.linspace(0.0, cum[-1], count)
+        return np.stack([np.interp(t, cum, pts[:, 0]), np.interp(t, cum, pts[:, 1])], axis=1)
+
+    top = (num_points + 1) // 2
+    out = np.concatenate([chain(idx[0], idx[1], top), chain(idx[2], idx[3], num_points - top)])
+    return out.astype(np.float32)
+
+
 def pad_polygon(poly: np.ndarray, max_points: int) -> Tuple[np.ndarray, int]:
     """Pads polygon array to max_points with zeros for batch collation."""
     n = len(poly)
@@ -130,14 +164,13 @@ def random_scale_crop(
             p[:, 1] = (p[:, 1] * new_h - y0) / h
     else:
         pad_img = np.zeros((h, w, 3), dtype=image.dtype)
-        pad_img[:new_h, :new_w] = image
+        dx = random.randint(0, w - new_w)
+        dy = random.randint(0, h - new_h)
+        pad_img[dy:dy + new_h, dx:dx + new_w] = image
         image = pad_img
         for p in polys:
-            p[:, 0] = p[:, 0] * new_w / w
-            p[:, 1] = p[:, 1] * new_h / h
-    for p in polys:
-        p[:, 0] = np.clip(p[:, 0], 0.0, 1.0)
-        p[:, 1] = np.clip(p[:, 1], 0.0, 1.0)
+            p[:, 0] = (p[:, 0] * new_w + dx) / w
+            p[:, 1] = (p[:, 1] * new_h + dy) / h
     return image, polys
 
 
@@ -168,8 +201,8 @@ def random_rotate(
         ones = np.ones((len(pts), 1))
         pts_h = np.hstack([pts, ones])
         pts_r = (M @ pts_h.T).T
-        pts_r[:, 0] = np.clip(pts_r[:, 0] / w, 0.0, 1.0)
-        pts_r[:, 1] = np.clip(pts_r[:, 1] / h, 0.0, 1.0)
+        pts_r[:, 0] = pts_r[:, 0] / w
+        pts_r[:, 1] = pts_r[:, 1] / h
         p[:] = pts_r
     return image, polys
 
@@ -180,13 +213,13 @@ def random_gaussian_blur(image: np.ndarray) -> np.ndarray:
 
 
 class COCOTextAnnotationStore:
-    """Loads, filters (legible-only), and partitions COCO-Text v2.0 annotations using compact caching."""
+    """Loads COCO-Text v2.0 annotations with a compact cache. Legible instances are
+    training targets; illegible ones are kept as "ignore" regions."""
     def __init__(self, ann_file: str | Path):
-        import gc
         import pickle
 
         ann_file = Path(ann_file)
-        cache_file = ann_file.parent / "cocotext_compact.pkl" if ann_file.parent.exists() else Path("cocotext_compact.pkl")
+        cache_file = ann_file.parent / "cocotext_compact_v2.pkl"
 
         if cache_file.exists():
             print(f"  [COCOText] Fast loading compact annotation cache: {cache_file} ...")
@@ -194,53 +227,37 @@ class COCOTextAnnotationStore:
                 data = pickle.load(f)
             self.imgs = data["imgs"]
             self.img_to_anns = data["anns"]
-            self.legible_img_ids = list(self.img_to_anns.keys())
-            print(f"  [COCOText] Loaded {len(self.legible_img_ids):,} images with legible annotations.")
-            return
+        else:
+            if not ann_file.exists():
+                raise FileNotFoundError(f"Annotation file not found: {ann_file}")
+            print(f"  [COCOText] Parsing raw {ann_file} and generating compact cache ...")
+            with open(ann_file, "r", encoding="utf-8") as f:
+                ct = json.load(f)
 
-        if not ann_file.exists():
-            print(f"  [COCOText] Warning: Annotation file {ann_file} not found. Creating placeholder index.")
-            self.imgs = {}
-            self.legible_img_ids = []
-            self.img_to_anns = {}
-            return
-
-        print(f"  [COCOText] Parsing raw {ann_file} and generating compact cache ...")
-        with open(ann_file, "r", encoding="utf-8") as f:
-            ct = json.load(f)
-
-        self.legible_img_ids: List[str] = []
-        self.img_to_anns: Dict[str, List[dict]] = {}
-        for ann_id, ann in ct.get("anns", {}).items():
-            if ann.get("legibility") == "legible":
-                img_id = str(ann["image_id"])
-                if img_id not in self.img_to_anns:
-                    self.legible_img_ids.append(img_id)
-                self.img_to_anns.setdefault(img_id, []).append({
-                    "pts": ann.get("polygon", []),
-                    "bbox": ann.get("bbox", []),
+            anns: Dict[str, List[dict]] = {}
+            for ann in ct["anns"].values():
+                anns.setdefault(str(ann["image_id"]), []).append({
                     "mask": ann.get("mask", None),
+                    "bbox": ann.get("bbox", []),
+                    "legible": ann.get("legibility") == "legible",
                 })
+            self.img_to_anns = {i: a for i, a in anns.items() if any(x["legible"] for x in a)}
+            self.imgs = {}
+            for img_id in self.img_to_anns:
+                info = ct["imgs"][img_id]
+                self.imgs[img_id] = {k: info.get(k) for k in ("file_name", "width", "height", "set")}
 
-        self.imgs = {}
-        for img_id in self.img_to_anns:
-            img_info = ct.get("imgs", {}).get(img_id, {})
-            self.imgs[img_id] = {
-                "file_name": img_info.get("file_name", f"COCO_train2014_{int(img_id):012d}.jpg"),
-                "width": img_info.get("width"),
-                "height": img_info.get("height"),
-                "set": img_info.get("set", "train"),
-            }
+            try:
+                tmp = cache_file.with_suffix(f".tmp{os.getpid()}")
+                with open(tmp, "wb") as f:
+                    pickle.dump({"imgs": self.imgs, "anns": self.img_to_anns}, f,
+                                protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(tmp, cache_file)
+            except OSError as e:
+                print(f"  [COCOText] Note: cache write skipped: {e}")
 
-        del ct
-        gc.collect()
-
-        try:
-            with open(cache_file, "wb") as f:
-                pickle.dump({"imgs": self.imgs, "anns": self.img_to_anns}, f, protocol=pickle.HIGHEST_PROTOCOL)
-            print(f"  [COCOText] Cached compact annotations to {cache_file} ({cache_file.stat().st_size / (1024*1024):.2f} MB).")
-        except Exception as e:
-            print(f"  [COCOText] Note: cache write skipped: {e}")
+        self.legible_img_ids = sorted(self.img_to_anns.keys(), key=int)
+        print(f"  [COCOText] Loaded {len(self.legible_img_ids):,} images with legible annotations.")
 
     def get_splits(self, seed: int = 42) -> Tuple[List[str], List[str], List[str]]:
         """
@@ -264,58 +281,25 @@ class COCOTextAnnotationStore:
         test_final = val_ids_copy[split_idx:]
         return train_ids, val_final, test_final
 
-    def get_polygons_for_image(
-        self,
-        img_id: str,
-        num_points: int = 6,
-        img_dir: Optional[Path] = None,
-    ) -> Tuple[List[np.ndarray], str, int, int]:
-        anns = self.img_to_anns.get(img_id, [])
-        img_info = self.imgs.get(img_id, {})
-        fname = img_info.get("file_name", f"COCO_train2014_{int(img_id):012d}.jpg")
-        img_w = img_info.get("width", None)
-        img_h = img_info.get("height", None)
-
-        if img_w is None or img_h is None:
-            if img_dir is not None:
-                p = img_dir / fname
-                im = cv2.imread(str(p))
-                if im is not None:
-                    img_h, img_w = im.shape[:2]
-                else:
-                    img_h, img_w = 640, 640
-            else:
-                img_h, img_w = 640, 640
-
-        polys = []
-        for ann in anns:
-            poly = None
-            mask = ann.get("mask", None) or ann.get("polygon", None) or ann.get("pts", None)
+    def get_annotations(self, img_id: str) -> Tuple[List[np.ndarray], List[bool], str]:
+        """Returns (polygons in [0,1] with their original vertices, legible flags, file name)."""
+        info = self.imgs[img_id]
+        img_w, img_h = float(info["width"]), float(info["height"])
+        polys, legible = [], []
+        for ann in self.img_to_anns[img_id]:
+            mask = ann.get("mask")
             if mask is not None and len(mask) >= 6:
-                try:
-                    arr = np.asarray(mask, dtype=np.float32).reshape(-1, 2)
-                    if len(arr) >= 3:
-                        poly = _resample_polygon(arr, num_points)
-                except Exception:
-                    poly = None
-
-            if poly is None:
-                bbox = ann.get("bbox", None)
-                if bbox is None:
-                    continue
-                x, y, bw, bh = bbox
-                poly = np.array([[x, y], [x + bw, y],
-                                 [x + bw, y + bh], [x, y + bh]], dtype=np.float32)
-                if num_points != 4:
-                    poly = _resample_polygon(poly, num_points)
-
+                poly = np.asarray(mask, dtype=np.float32).reshape(-1, 2)
+            else:
+                x, y, bw, bh = ann["bbox"]
+                poly = np.array([[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]],
+                                dtype=np.float32)
             poly = poly.astype(np.float32).copy()
-            poly[:, 0] /= float(img_w)
-            poly[:, 1] /= float(img_h)
-            poly = np.clip(poly, 0.0, 1.0)
+            poly[:, 0] /= img_w
+            poly[:, 1] /= img_h
             polys.append(poly)
-
-        return polys, fname, int(img_h), int(img_w)
+            legible.append(bool(ann.get("legible", True)))
+        return polys, legible, info["file_name"]
 
 
 class COCOTextDataset(Dataset):
@@ -351,85 +335,71 @@ class COCOTextDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         img_id = self.img_ids[idx]
-        normed, fname, h, w = self.ann_store.get_polygons_for_image(
-            img_id, num_points=self.num_points, img_dir=self.img_dir
-        )
+        polys, legible, fname = self.ann_store.get_annotations(img_id)
 
         img_path = self.img_dir / fname
         image = cv2.imread(str(img_path))
         if image is None:
-            image = np.zeros((self.img_size, self.img_size, 3), dtype=np.uint8)
-            h, w = self.img_size, self.img_size
-        else:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-            h, w = image.shape[:2]
+            raise FileNotFoundError(f"Cannot read image {img_path} (check data.img_dir)")
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        h, w = image.shape[:2]
 
-        if self.augment and len(normed) > 0:
+        if self.augment:
             if random.random() < self.aug_cfg.flip_prob:
-                image, normed = random_horizontal_flip(image, normed)
-            image, normed = random_scale_crop(
-                image, normed,
+                image, polys = random_horizontal_flip(image, polys)
+            image, polys = random_scale_crop(
+                image, polys,
                 scale_range=(self.aug_cfg.scale_range_lo, self.aug_cfg.scale_range_hi)
             )
             if random.random() < self.aug_cfg.rotate_prob:
-                image, normed = random_rotate(image, normed, max_angle=self.aug_cfg.rotate_max_angle)
+                image, polys = random_rotate(image, polys, max_angle=self.aug_cfg.rotate_max_angle)
             if random.random() < self.aug_cfg.jitter_prob:
                 image = random_color_jitter(image)
             if random.random() < self.aug_cfg.blur_prob:
                 image = random_gaussian_blur(image)
 
-        normed = [p for p in normed if polygon_area(p) > self.min_poly_area]
-        normed = [
-            p for p in normed
-            if max(p[:, 0].max() - p[:, 0].min(),
-                   p[:, 1].max() - p[:, 1].min()) * self.img_size >= self.min_box_pixels
-        ]
-
-        normed = [_canonicalize_polygon(p) for p in normed]
+        targets, ignores = [], []
+        for poly, is_legible in zip(polys, legible):
+            full_area = polygon_area(poly)
+            clipped = np.clip(poly, 0.0, 1.0)
+            area = polygon_area(clipped)
+            if area <= self.min_poly_area:
+                continue
+            side = max(np.ptp(clipped[:, 0]), np.ptp(clipped[:, 1])) * self.img_size
+            pts = _to_text_polygon(clipped, self.num_points)
+            keep = (is_legible and side >= self.min_box_pixels
+                    and area >= self.aug_cfg.min_visibility * full_area)
+            (targets if keep else ignores).append(pts)
 
         image = cv2.resize(image, (self.img_size, self.img_size), interpolation=cv2.INTER_LINEAR)
-        mask = np.zeros((self.img_size, self.img_size), dtype=np.uint8)
-        for p in normed:
-            pts = (p * self.img_size).astype(np.int32)
-            cv2.fillPoly(mask, [pts], color=1)
 
+        def pack(items: List[np.ndarray]) -> Tuple[torch.Tensor, torch.Tensor]:
+            out = np.zeros((self.max_targets, self.num_points, 2), dtype=np.float32)
+            valid = torch.zeros(self.max_targets, dtype=torch.bool)
+            for i, p in enumerate(items[:self.max_targets]):
+                out[i] = p
+                valid[i] = True
+            return torch.from_numpy(out), valid
 
-        padded, real_counts = [], []
-        for p in normed:
-            pp, rc = pad_polygon(p, self.num_points)
-            padded.append(pp)
-            real_counts.append(rc)
-
-        num_real = min(len(padded), self.max_targets)
-        polys_np = np.zeros((self.max_targets, self.num_points, 2), dtype=np.float32)
-        for i, p in enumerate(padded[:self.max_targets]):
-            polys_np[i] = p
-
-        polys_tensor = torch.from_numpy(polys_np.copy())
-        valid_mask = torch.zeros(self.max_targets, dtype=torch.bool)
-        valid_mask[:num_real] = True
-        labels = torch.zeros(self.max_targets, dtype=torch.long)
-        labels[:num_real] = 1
-
-        point_mask = torch.zeros(self.max_targets, self.num_points, dtype=torch.bool)
-        for i in range(num_real):
-            point_mask[i, :real_counts[i]] = True
-
+        polys_tensor, valid_mask = pack(targets)
+        ignore_tensor, ignore_mask = pack(ignores)
+        labels = valid_mask.long()
+        point_mask = valid_mask.unsqueeze(1).expand(-1, self.num_points).clone()
 
         image_tensor = (
             torch.from_numpy(image.copy())
             .permute(2, 0, 1).float().div(255.0)
             .sub(IMAGENET_MEAN).div(IMAGENET_STD)
         )
-        mask_tensor = torch.from_numpy(mask.copy()).unsqueeze(0).float()
 
         return image_tensor, {
             "polygons": polys_tensor,
             "labels": labels,
             "valid_mask": valid_mask,
             "point_mask": point_mask,
+            "ignore_polygons": ignore_tensor,
+            "ignore_mask": ignore_mask,
             "orig_size": torch.tensor([h, w]),
-            "mask": mask_tensor,
         }
 
 
@@ -440,6 +410,7 @@ def polygon_collate_fn(batch: List[Tuple[torch.Tensor, dict]]) -> Tuple[torch.Te
 
 
 def _seed_worker(worker_id: int):
+    cv2.setNumThreads(0)
     worker_seed = torch.initial_seed() % 2**32
     np.random.seed(worker_seed)
     random.seed(worker_seed)
@@ -448,6 +419,8 @@ def _seed_worker(worker_id: int):
 def build_loaders(
     cfg: Config,
     ann_store: Optional[COCOTextAnnotationStore] = None,
+    rank: int = 0,
+    world_size: int = 1,
 ) -> Tuple[DataLoader, DataLoader, DataLoader, COCOTextAnnotationStore]:
     """
     Builds single-GPU, laptop-safe (train_loader, val_loader, test_loader, ann_store).
@@ -495,7 +468,7 @@ def build_loaders(
 
 
     cpu_cores = os.cpu_count() or 1
-    num_workers = min(cfg.hardware.num_workers, max(1, cpu_cores // 2), 4)
+    num_workers = min(cfg.hardware.num_workers, max(1, cpu_cores // world_size), 4)
     use_pin_memory = cfg.hardware.pin_memory and torch.cuda.is_available()
     persistent = cfg.hardware.persistent_workers and (num_workers > 0)
 
@@ -503,12 +476,18 @@ def build_loaders(
     bs = getattr(cfg.hardware, "micro_batch_size", 4)
 
     g = torch.Generator()
-    g.manual_seed(cfg.train.seed)
+    g.manual_seed(cfg.train.seed + rank)
+
+    sampler = None
+    if world_size > 1:
+        sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank,
+                                     shuffle=True, seed=cfg.train.seed, drop_last=True)
 
     train_loader = DataLoader(
         train_dataset,
         batch_size=bs,
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         collate_fn=polygon_collate_fn,
         num_workers=num_workers,
         pin_memory=use_pin_memory,

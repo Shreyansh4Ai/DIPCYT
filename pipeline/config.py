@@ -17,20 +17,21 @@ from typing import List, Optional
 @dataclass
 class ModelConfig:
     img_size: int = 640
-    num_queries: int = 32
+    num_queries: int = 64
     num_points: int = 6
     fpn_out_channels: int = 256
     pretrained_backbone: bool = True
     pretrained_cache_path: str = "yolov5s.pt"
-    head_encoder_layers: List[int] = field(default_factory=lambda: [1, 2, 2, 2])
-    head_decoder_layers: int = 6
+    head_encoder_layers: List[int] = field(default_factory=lambda: [0, 1, 2, 2])
+    head_decoder_layers: int = 3
     head_nhead: int = 8
     head_dim_feedforward: int = 1024
     head_dropout: float = 0.1
-    conf_bias_init: float = -4.0
+    conf_bias_init: float = -4.6
     fpcbam_reduction_ratio: int = 16
     swin_window_size: int = 5
     swin_nhead: int = 8
+    aux_loss: bool = True
     enable_gradient_checkpointing: bool = False
 
 @dataclass
@@ -38,13 +39,14 @@ class LossConfig:
     lambda_coord: float = 5.0
     lambda_giou: float = 2.0
     lambda_conf: float = 2.0
-    lambda_shape: float = 1.0
-    focal_alpha: float = 0.75
-    focal_gamma: float = 1.0
+    lambda_shape: float = 0.5
+    focal_alpha: float = 0.25
+    focal_gamma: float = 2.0
 
 
 @dataclass
 class MatcherConfig:
+    class_cost_weight: float = 2.0
     center_cost_weight: float = 5.0
     size_cost_weight: float = 1.0
     giou_cost_weight: float = 2.0
@@ -75,11 +77,14 @@ class TrainConfig:
     num_epochs: int = 30
     optimizer: str = "AdamW"
     lr: float = 1e-4
+    backbone_lr_mult: float = 0.1
+    max_hours: float = 0.0          # 0 = no wall-clock limit
+    resume_search_dir: str = ""     # searched for last.pth when --resume auto
     weight_decay: float = 1e-4
     sgd_momentum: float = 0.9
     scheduler: str = "cosine"
-    warmup_steps: int = 0
-    grad_clip: float = 1.0
+    warmup_steps: int = 1000
+    grad_clip: float = 0.1
     backbone_unfreeze_epoch: int = 0
     checkpoint_dir: str = "checkpoints"
     save_every_epoch: int = 1
@@ -96,15 +101,16 @@ class DataConfig:
     max_targets: int = 128
     img_size: int = 640
     min_poly_area: float = 1e-6
-    min_box_pixels: int = 26
+    min_box_pixels: int = 8
     augment: bool = True
-    scale_range_lo: float = 0.7
-    scale_range_hi: float = 1.3
+    scale_range_lo: float = 0.5
+    scale_range_hi: float = 2.0
     rotate_max_angle: int = 10
     flip_prob: float = 0.5
     jitter_prob: float = 0.5
     blur_prob: float = 0.2
     rotate_prob: float = 0.4
+    min_visibility: float = 0.4     # cropped-away instances below this are ignored
 
 @dataclass
 class Config:

@@ -52,7 +52,7 @@ def main():
     eval_parser = subparsers.add_parser("eval", help="Evaluate checkpoint on validation/test set")
     eval_parser.add_argument("--checkpoint", type=str, required=True, help="Path to model checkpoint")
     eval_parser.add_argument("--config", type=str, default="default_config.yaml", help="Path to config YAML")
-    eval_parser.add_argument("--conf-thresh", type=float, default=0.3, help="Confidence threshold")
+    eval_parser.add_argument("--conf-thresh", type=float, default=None, help="Confidence threshold (default: best-F1)")
     eval_parser.add_argument("--split", type=str, default="val", choices=["val", "test"], help="Dataset split")
 
     sweep_parser = subparsers.add_parser("sweep", help="Sweep confidence thresholds for optimal F1")
@@ -90,7 +90,7 @@ def main():
 
         metrics = evaluate_model(model, loader, device, conf_thresh=args.conf_thresh)
         print("=" * 50)
-        print(f"Results (Confidence > {args.conf_thresh}):")
+        print(f"Results (Confidence > {metrics['threshold']}):")
         print(f"  Instance Precision : {metrics['precision']:.4f}")
         print(f"  Instance Recall    : {metrics['recall']:.4f}")
         print(f"  Instance F1        : {metrics['f1']:.4f}")
