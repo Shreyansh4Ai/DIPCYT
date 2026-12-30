@@ -455,7 +455,7 @@ Every run writes to the checkpoint directory:
 | `best_model.pth` | Weights with the highest validation F1, and their confidence threshold |
 | `history.csv` | Loss and validation metrics per epoch |
 
-`--resume auto` continues from `last.pth`. Setting `max_hours` stops training cleanly between epochs before a session limit. Do not change the number of epochs or the batch size when resuming, because the learning-rate schedule depends on them.
+`--resume auto` continues from `last.pth`. Setting `max_hours` stops training cleanly between epochs before a session limit. The number of epochs, the batch size, and the number of GPUs must stay the same when resuming, because the learning-rate schedule depends on them; a mismatch raises an error.
 
 ### Logging
 
@@ -604,7 +604,19 @@ For GPU training, install the PyTorch build that matches your CUDA environment u
 3. Add the `sauravchat/mscoco2014` dataset as input.
 4. Choose **Save Version**, then **Save & Run All**.
 
-The notebook first checks that the model can memorize eight images, then trains on all GPUs and reports test metrics. Training stops after about 11 hours. To continue, add the output of the previous version as an input and run again.
+The first session also checks that the model can memorize eight images before it starts training.
+
+#### Training in several sessions
+
+Kaggle stops a session after 12 hours, so the 60 epochs are split over several sessions. The notebook plans for 11.5 hours in total: training stops between epochs, and the last checkpoint is saved with the output.
+
+For every later session:
+
+1. Add the output of the previous version as an input. If it is already attached, update it to the newest version.
+2. Set `CONTINUE_FROM_EPOCH` in the first code cell to the number printed at the end of the previous session.
+3. Choose **Save & Run All** again.
+
+The notebook stops within minutes if the checkpoint is missing or outdated. The log shows the training time left after each epoch. To use only part of the weekly GPU quota, lower `SESSION_HOURS`. The test split is scored once, after the last epoch.
 
 The notebook is generated. After changing `pipeline/` or `kaggle_config.yaml`, rebuild it with:
 

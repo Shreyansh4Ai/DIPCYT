@@ -239,16 +239,21 @@ def load_checkpoint(
     return ckpt.get("epoch", 0), ckpt.get("step", 0), ckpt.get("metric", 0.0)
 
 
+def checkpoint_epoch(path: str | Path) -> int:
+    """Number of completed epochs in a checkpoint (memory-mapped, so tensors are not read)."""
+    return torch.load(path, map_location="cpu", weights_only=False, mmap=True)["epoch"] + 1
+
+
 def _find_resume_checkpoint(cfg: Config) -> Optional[Path]:
-    """last.pth from this session, else the newest one under train.resume_search_dir."""
+    """last.pth from this session, else the most advanced one under train.resume_search_dir."""
     local = Path(cfg.train.checkpoint_dir) / "last.pth"
     if local.exists():
         return local
     root = cfg.train.resume_search_dir
     if root and Path(root).exists():
-        found = sorted(Path(root).rglob("last.pth"), key=lambda p: p.stat().st_mtime)
+        found = list(Path(root).rglob("last.pth"))
         if found:
-            return found[-1]
+            return max(found, key=checkpoint_epoch)
     return None
 
 
@@ -402,9 +407,19 @@ def train_pipeline(
     start_epoch, best_f1, last_duration = 0, -1.0, 0.0
     if resume_path:
         path = Path(resume_path)
-        epoch, _, _ = load_checkpoint(model, optimizer, scheduler, scaler, path=path, device=device)
-        state = torch.load(path, map_location="cpu", weights_only=False)
+        epoch, step, _ = load_checkpoint(model, optimizer, scheduler, scaler, path=path, device=device)
+        state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
         start_epoch = epoch + 1
+        # the LR schedule is a function of the step count, so both must stay the same
+        old_epochs = state.get("config", {}).get("train", {}).get("num_epochs", cfg.train.num_epochs)
+        if old_epochs != cfg.train.num_epochs or step != start_epoch * steps_per_epoch:
+            raise ValueError(
+                f"{path} was trained with num_epochs={old_epochs} and {step // start_epoch} steps/epoch, "
+                f"but this run has num_epochs={cfg.train.num_epochs} and {steps_per_epoch} steps/epoch. "
+                f"Use the same num_epochs, batch size and number of GPUs.")
+        # otherwise every session would repeat the first epochs' shuffling and augmentation
+        if train_loader.generator is not None:
+            train_loader.generator.manual_seed(cfg.train.seed + rank + 1000 * start_epoch)
         best_f1 = state.get("best_f1", state.get("metric", -1.0))
         last_duration = state.get("epoch_seconds", 0.0)
         previous_best = path.parent / "best_model.pth"
@@ -475,6 +490,11 @@ def train_pipeline(
                 f"val P {metrics['precision']:.4f} R {metrics['recall']:.4f} F1 {f1:.4f} "
                 f"@conf {metrics['threshold']:.2f} | area F1 {metrics['area_f1']:.4f} | "
                 f"{last_duration/60:.1f} min")
+            hours_left = (cfg.train.num_epochs - epoch - 1) * last_duration / 3600
+            sessions = (f" (~{math.ceil(hours_left / cfg.train.max_hours)} more session(s) of "
+                        f"{cfg.train.max_hours:.1f}h, including the rest of this one)"
+                        if cfg.train.max_hours > 0 and hours_left > 0 else "")
+            logger.log(f"  Training time left: ~{hours_left:.1f}h{sessions}")
 
             history = ckpt_dir / "history.csv"
             history.parent.mkdir(parents=True, exist_ok=True)
