@@ -4,16 +4,22 @@ DIPCYT-X40s — Loss Functions & Hungarian Matcher
 Implements 4-head size-bucketed Hungarian assignment and composite loss:
   L = λ_coord * L_coord + λ_giou * L_giou + λ_conf * L_focal + λ_shape * L_shape
 
-Guards:
-  - Size-bucketed matching matches scale-specialised heads (D1-D4) to appropriate GT sizes.
-  - Class-balanced focal loss normalises positive and negative queries independently.
-  - Convexity regularisation penalty prevents self-intersecting polygon degeneracies.
+Details:
+  - Size-bucketed matching routes GT to the scale-specialised heads (D1-D4). Text close to
+    a size threshold is taught to both neighbouring heads, so neither learns to reject it;
+    the resulting duplicates are removed at inference (eval.suppress_duplicates).
+  - Scores are trained to predict the IoU of their polygon (varifocal loss), or plain
+    text/no-text focal loss with quality_scores=False.
+  - Normalised by the number of matched instances (DETR convention).
+  - Queries falling in ignore regions are not penalised.
+  - Differentiable convexity penalty against self-intersecting polygons.
 """
 
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple, Any
 
+import shapely
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -91,32 +97,44 @@ def _giou_loss_matched(pred_coords: torch.Tensor, gt_coords: torch.Tensor) -> to
     return (1.0 - giou).mean()
 
 
-def _polygon_shape_penalty(polys: torch.Tensor, point_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """Penalises non-convex / self-intersecting polygon turns."""
-    M, P, _ = polys.shape
-    if M == 0 or P < 3:
+def _polygon_shape_penalty(polys: torch.Tensor) -> torch.Tensor:
+    """Differentiable convexity penalty. Vertices are ordered clockwise (in image
+    coordinates), so every turn should have a non-negative sine."""
+    if polys.shape[0] == 0 or polys.shape[1] < 3:
         return polys.sum() * 0.0
-    x, y = polys[..., 0], polys[..., 1]
-    x1, y1 = torch.roll(x, -1, dims=1), torch.roll(y, -1, dims=1)
-    xm1, ym1 = torch.roll(x, 1, dims=1), torch.roll(y, 1, dims=1)
-    e1x, e1y = x - xm1, y - ym1
-    e2x, e2y = x1 - x, y1 - y
-    cross = e1x * e2y - e1y * e2x
-    majority = torch.sign(cross.sum(dim=1, keepdim=True))
-    disagree = (torch.sign(cross) != majority).float()
-    if point_mask is not None:
-        pm = point_mask.float()
-        disagree = disagree * pm
-        denom = pm.sum(dim=1).clamp(min=1.0)
-    else:
-        denom = torch.tensor(float(P), device=polys.device)
-    return (disagree.sum(dim=1) / denom).mean()
+    e1 = polys - torch.roll(polys, 1, dims=1)
+    e2 = torch.roll(polys, -1, dims=1) - polys
+    cross = e1[..., 0] * e2[..., 1] - e1[..., 1] * e2[..., 0]
+    norm = (e1.pow(2).sum(-1).clamp(min=1e-8) * e2.pow(2).sum(-1).clamp(min=1e-8)).sqrt()
+    return F.relu(-cross / norm).mean()
+
+
+def _in_ignore_region(pred_boxes: torch.Tensor, ignore_boxes: torch.Tensor,
+                      threshold: float = 0.5) -> torch.Tensor:
+    """True for predicted boxes mostly covered by an ignore region."""
+    lt = torch.max(pred_boxes[:, None, :2], ignore_boxes[None, :, :2])
+    rb = torch.min(pred_boxes[:, None, 2:], ignore_boxes[None, :, 2:])
+    inter = (rb - lt).clamp(min=0).prod(-1)
+    area = (pred_boxes[:, 2:] - pred_boxes[:, :2]).clamp(min=0).prod(-1)
+    return (inter / area[:, None].clamp(min=1e-8)).amax(dim=1) > threshold
+
+
+@torch.no_grad()
+def _matched_iou(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
+    """IoU of the convex hulls of matched polygon pairs: (N, P, 2) x 2 -> (N,)."""
+    a = shapely.convex_hull(shapely.multipoints(pred.double().cpu().numpy()))
+    b = shapely.convex_hull(shapely.multipoints(gt.double().cpu().numpy()))
+    inter = shapely.area(shapely.intersection(a, b))
+    union = shapely.area(a) + shapely.area(b) - inter
+    return torch.as_tensor(inter / union.clip(min=1e-12), dtype=pred.dtype,
+                           device=pred.device).clamp(0.0, 1.0)
 
 
 class PolygonHungarianLoss(nn.Module):
     """
-    Hungarian matching loss for 4 multi-scale polygon detection heads (D1-D4).
-    Uses scale buckets to route GT instances to the architecturally appropriate head.
+    Set-prediction loss for 4 multi-scale polygon heads (D1-D4). Ground truth is routed
+    to a head by size, then matched one-to-one inside that head (Hungarian). The same
+    loss is applied to every decoder layer and to the per-cell proposals.
     """
     def __init__(
         self,
@@ -133,11 +151,15 @@ class PolygonHungarianLoss(nn.Module):
         self.lambda_shape = loss_cfg.lambda_shape
         self.focal_alpha  = loss_cfg.focal_alpha
         self.focal_gamma  = loss_cfg.focal_gamma
+        self.quality_scores = loss_cfg.quality_scores
+        self.quality_alpha  = loss_cfg.quality_alpha
 
+        self.class_cost_weight  = matcher_cfg.class_cost_weight
         self.center_cost_weight = matcher_cfg.center_cost_weight
         self.size_cost_weight   = matcher_cfg.size_cost_weight
         self.giou_cost_weight   = matcher_cfg.giou_cost_weight
         self.bucket_thresholds  = matcher_cfg.bucket_thresholds
+        self.bucket_overlap     = matcher_cfg.bucket_overlap
 
         self.reset_log()
 
@@ -153,170 +175,134 @@ class PolygonHungarianLoss(nn.Module):
         return (self._log_coord / n, self._log_conf / n,
                 self._log_pos / n, self._log_neg / n)
 
-    @staticmethod
-    def sigmoid_focal_loss(
-        logits: torch.Tensor,
-        targets: torch.Tensor,
-        alpha: float = 0.75,
-        gamma: float = 1.0,
-    ) -> torch.Tensor:
-        """Class-balanced focal loss: normalises positive and negative queries independently."""
+    def _focal(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         p = torch.sigmoid(logits)
-        ce_loss = F.binary_cross_entropy_with_logits(logits, targets, reduction='none')
+        ce = F.binary_cross_entropy_with_logits(logits, targets, reduction='none')
         p_t = p * targets + (1.0 - p) * (1.0 - targets)
-        focal = ce_loss * ((1.0 - p_t) ** gamma)
+        alpha_t = self.focal_alpha * targets + (1.0 - self.focal_alpha) * (1.0 - targets)
+        return alpha_t * (1.0 - p_t) ** self.focal_gamma * ce
 
-        pos_mask = (targets > 0.5)
-        neg_mask = ~pos_mask
-        n_pos = pos_mask.sum().clamp(min=1.0)
-        n_neg = neg_mask.sum().clamp(min=1.0)
+    def _varifocal(self, logits: torch.Tensor, quality: torch.Tensor,
+                   positive: torch.Tensor) -> torch.Tensor:
+        """Positives: cross-entropy towards their IoU. Negatives: focal-weighted."""
+        weight = torch.where(positive, quality.clamp(min=0.1),
+                             self.quality_alpha * logits.detach().sigmoid() ** self.focal_gamma)
+        return weight * F.binary_cross_entropy_with_logits(logits, quality, reduction='none')
 
-        pos_loss = (focal * pos_mask).sum() / n_pos
-        neg_loss = (focal * neg_mask).sum() / n_neg
-        return alpha * pos_loss + (1.0 - alpha) * neg_loss
+    @torch.no_grad()
+    def _match(self, logits: torch.Tensor, coords: torch.Tensor,
+               gt_polys: torch.Tensor, head_sizes: List[int]) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Matches the queries of one image to its GT, separately in every head.
+        Returns (query idx, gt idx); a GT near a size threshold can appear in two heads."""
+        gt_boxes = _poly_to_box(gt_polys)
+        gt_cxcywh = _box_cxcywh(gt_boxes)
+        pred_boxes = _poly_to_box(coords)
+        pred_cxcywh = _box_cxcywh(pred_boxes)
+
+        size = gt_cxcywh[:, 2:].amax(dim=1)
+        thresholds = torch.tensor(self.bucket_thresholds, device=size.device)
+        # lowest and highest head responsible for each GT (equal unless near a threshold)
+        low_head  = torch.bucketize(size / self.bucket_overlap, thresholds, right=True)
+        high_head = torch.bucketize(size * self.bucket_overlap, thresholds, right=True)
+
+        prob = logits.sigmoid()
+        a, g = self.focal_alpha, self.focal_gamma
+        class_cost = (a * (1 - prob) ** g * -(prob + 1e-8).log()
+                      - (1 - a) * prob ** g * -(1 - prob + 1e-8).log())
+
+        cost = (self.class_cost_weight * class_cost[:, None]
+                + self.center_cost_weight * torch.cdist(pred_cxcywh[:, :2], gt_cxcywh[:, :2], p=1)
+                + self.size_cost_weight * torch.cdist(pred_cxcywh[:, 2:], gt_cxcywh[:, 2:], p=1)
+                + self.giou_cost_weight * (1.0 - _pairwise_giou(pred_boxes, gt_boxes)))
+        cost = torch.nan_to_num(cost, nan=1e4, posinf=1e4, neginf=-1e4).cpu().numpy()
+        low_head, high_head = low_head.cpu().numpy(), high_head.cpu().numpy()
+
+        rows, cols = [], []
+        start = 0
+        for head, count in enumerate(head_sizes):
+            gt_idx = ((low_head <= head) & (head <= high_head)).nonzero()[0]
+            first, start = start, start + count
+            if len(gt_idx) == 0:
+                continue
+            r, c = linear_sum_assignment(cost[first:first + count][:, gt_idx])
+            rows.extend((r + first).tolist())
+            cols.extend(gt_idx[c].tolist())
+        device = logits.device
+        return (torch.tensor(rows, dtype=torch.long, device=device),
+                torch.tensor(cols, dtype=torch.long, device=device))
+
+    def _layer_loss(self, pred_logits, pred_coords, batch, head_sizes, log: bool):
+        conf = pred_coords.sum() * 0.0
+        coord, giou, shape = conf.clone(), conf.clone(), conf.clone()
+        num_matched = 0
+        pos_conf, neg_conf = [], []
+
+        for i, (gt_polys, ignore_boxes) in enumerate(batch):
+            logits, coords = pred_logits[i, :, 0], pred_coords[i]
+            target = torch.zeros_like(logits)
+            positive = torch.zeros_like(logits, dtype=torch.bool)
+            counted = torch.ones_like(logits, dtype=torch.bool)
+            if len(ignore_boxes):
+                counted = ~_in_ignore_region(_poly_to_box(coords.detach()), ignore_boxes)
+
+            if len(gt_polys):
+                q, g = self._match(logits.detach(), coords.detach(), gt_polys, head_sizes)
+                matched, gts = coords[q], gt_polys[g]
+                target[q] = _matched_iou(matched, gts) if self.quality_scores else 1.0
+                positive[q] = True
+                counted[q] = True
+                num_matched += len(q)
+                coord = coord + (matched - gts).abs().mean(dim=(1, 2)).sum()
+                if len(q):
+                    giou = giou + _giou_loss_matched(matched, gts) * len(q)
+                    shape = shape + _polygon_shape_penalty(matched) * len(q)
+
+            cls = (self._varifocal(logits, target, positive) if self.quality_scores
+                   else self._focal(logits, target))
+            conf = conf + (cls * counted).sum()
+
+            if log:
+                prob = logits.detach().sigmoid()
+                if positive.any():
+                    pos_conf.append(prob[positive].mean().item())
+                neg_conf.append(prob[~positive].mean().item())
+
+        n = max(num_matched, 1)
+        total = (self.lambda_coord * coord + self.lambda_giou * giou
+                 + self.lambda_conf * conf + self.lambda_shape * shape) / n
+        if log:
+            self._log_coord += float(coord.detach()) / n
+            self._log_conf  += float(conf.detach()) / n
+            self._log_pos   += sum(pos_conf) / max(len(pos_conf), 1)
+            self._log_neg   += sum(neg_conf) / max(len(neg_conf), 1)
+            self._log_n     += 1
+        return total
 
     def forward(
         self,
         outputs: Dict[str, torch.Tensor],
         targets: List[Dict[str, torch.Tensor]],
     ) -> torch.Tensor:
-        pred_logits = outputs["pred_logits"]   # (B, 4Q, 1)
-        pred_coords = outputs["pred_coords"]   # (B, 4Q, NP, 2)
-        ref_centers = outputs["ref_centers"]   # (B, 4Q, 2)
-        if ref_centers.dim() == 4:
-            ref_centers = ref_centers.mean(dim=2)
-
-        B = pred_logits.shape[0]
-        Q = pred_logits.shape[1]              # 4 * queries_per_head
-        Q_PER_HEAD = Q // 4
-
-        total_loss  = pred_coords.sum() * 0.0
-        batch_coord = 0.0
-        batch_conf  = 0.0
-        batch_pos_c = 0.0
-        batch_neg_c = 0.0
-
-        for i in range(B):
-            gt_polys   = targets[i]["polygons"].to(pred_logits.device, dtype=torch.float32)
-            valid_mask = targets[i]["valid_mask"].to(pred_logits.device)
-            point_mask = targets[i]["point_mask"].to(pred_logits.device)
-
-            with torch.no_grad():
-                pred_prob = pred_logits[i, :, 0].sigmoid().clamp(min=1e-6, max=1 - 1e-6)
-                pred_boxes = _poly_to_box(pred_coords[i])
-                gt_boxes   = _poly_to_box(gt_polys)
-                valid_gt_idx = valid_mask.nonzero(as_tuple=True)[0]
-
-                row_ind_t = torch.empty(0, dtype=torch.long, device=pred_logits.device)
-                col_ind_t = torch.empty(0, dtype=torch.long, device=pred_logits.device)
-
-                if len(valid_gt_idx) > 0:
-                    pred_cxcywh = _box_cxcywh(pred_boxes)
-                    gt_cxcywh   = _box_cxcywh(gt_boxes[valid_gt_idx])
-
-                    pred_c = ref_centers[i]                          # (Q, 2)
-                    gt_c   = gt_cxcywh[:, :2]                        # (Gv, 2)
-                    pred_s = pred_cxcywh[:, 2:]                      # (Q, 2)
-                    gt_s   = gt_cxcywh[:, 2:]                        # (Gv, 2)
-
-
-                    gt_boxes_valid = gt_boxes[valid_gt_idx]
-                    gt_w = (gt_boxes_valid[:, 2] - gt_boxes_valid[:, 0]).clamp(min=0)
-                    gt_h = (gt_boxes_valid[:, 3] - gt_boxes_valid[:, 1]).clamp(min=0)
-                    max_size = torch.max(gt_w, gt_h)
-
-                    Gv = len(valid_gt_idx)
-                    head_of_gt = torch.zeros(Gv, dtype=torch.long, device=pred_logits.device)
-
-                    t0, t1, t2 = self.bucket_thresholds
-                    head_of_gt[(max_size >= t0) & (max_size < t1)] = 1   # D2
-                    head_of_gt[(max_size >= t1) & (max_size < t2)] = 2   # D3
-                    head_of_gt[(max_size >= t2)]                   = 3   # D4
-
-
-                    all_rows, all_cols = [], []
-                    for head_idx in range(4):
-                        head_gt_local = (head_of_gt == head_idx).nonzero(as_tuple=True)[0]
-                        if len(head_gt_local) == 0:
-                            continue
-                        q_start = head_idx * Q_PER_HEAD
-                        q_end   = q_start + Q_PER_HEAD
-
-                        center_cost = (pred_c[q_start:q_end].unsqueeze(1)
-                                       - gt_c[head_gt_local].unsqueeze(0)).abs().sum(-1)
-                        size_cost   = (pred_s[q_start:q_end].unsqueeze(1)
-                                       - gt_s[head_gt_local].unsqueeze(0)).abs().sum(-1)
-                        giou_cost   = 1.0 - _pairwise_giou(
-                            pred_boxes[q_start:q_end], gt_boxes_valid[head_gt_local])
-
-                        cost_matrix = (self.center_cost_weight * center_cost
-                                       + self.size_cost_weight * size_cost
-                                       + self.giou_cost_weight * giou_cost)
-
-                        cost_np = cost_matrix.cpu().float().numpy()
-                        r, c = linear_sum_assignment(cost_np)
-                        all_rows.append(torch.as_tensor(r, device=pred_logits.device) + q_start)
-                        all_cols.append(valid_gt_idx[head_gt_local[
-                            torch.as_tensor(c, device=pred_logits.device)]])
-
-                    if all_rows:
-                        row_ind_t = torch.cat(all_rows)
-                        col_ind_t = torch.cat(all_cols)
-
-
-            valid_col_mask = valid_mask[col_ind_t]
-            matched_preds  = pred_coords[i][row_ind_t]
-            matched_gts    = gt_polys[col_ind_t]
-            matched_pmask  = point_mask[col_ind_t]
-
-            coord_err   = (matched_preds - matched_gts).abs()
-            valid_poly  = valid_col_mask.float().view(-1, 1, 1)
-            valid_pts   = matched_pmask.float().unsqueeze(-1)
-            combined    = valid_poly * valid_pts
-            num_real_pts = combined.sum().clamp(min=1.0)
-
-            loss_coord = (coord_err * combined).sum() / num_real_pts
-
-            if valid_col_mask.any():
-                loss_giou  = _giou_loss_matched(
-                    matched_preds[valid_col_mask], matched_gts[valid_col_mask])
-                loss_shape = _polygon_shape_penalty(
-                    matched_preds[valid_col_mask], matched_pmask[valid_col_mask])
+        device = outputs["pred_logits"].device
+        batch = []
+        for t in targets:
+            valid = t["valid_mask"]
+            gt = t["polygons"][valid].to(device, dtype=torch.float32)
+            if "ignore_mask" in t and t["ignore_mask"].any():
+                ignore = t["ignore_polygons"][t["ignore_mask"]].to(device, dtype=torch.float32)
+                ignore_boxes = _poly_to_box(ignore)
             else:
-                loss_giou  = loss_coord * 0.0
-                loss_shape = loss_coord * 0.0
+                ignore_boxes = gt.new_zeros((0, 4))
+            batch.append((gt, ignore_boxes))
 
-            conf_target = torch.zeros(Q, device=pred_logits.device)
-            valid_rows  = row_ind_t[valid_col_mask]
-            conf_target[valid_rows] = 1.0
-
-            loss_conf = self.sigmoid_focal_loss(
-                pred_logits[i, :, 0], conf_target,
-                alpha=self.focal_alpha, gamma=self.focal_gamma)
-
-            img_loss = (self.lambda_coord * loss_coord
-                        + self.lambda_giou * loss_giou
-                        + self.lambda_conf * loss_conf
-                        + self.lambda_shape * loss_shape)
-            total_loss = total_loss + img_loss * valid_mask.any().float()
-
-            batch_coord += loss_coord.item()
-            batch_conf  += loss_conf.item()
-
-            with torch.no_grad():
-                if valid_rows.numel() > 0:
-                    batch_pos_c += pred_prob[valid_rows].mean().item()
-                    neg_mask = torch.ones(Q, dtype=torch.bool, device=pred_logits.device)
-                    neg_mask[valid_rows] = False
-                    batch_neg_c += (pred_prob[neg_mask].mean().item()
-                                    if neg_mask.any() else 0.0)
-                else:
-                    batch_neg_c += pred_prob.mean().item()
-
-        self._log_coord += batch_coord / B
-        self._log_conf  += batch_conf / B
-        self._log_pos   += batch_pos_c / B
-        self._log_neg   += batch_neg_c / B
-        self._log_n     += 1
-
-        return total_loss / B
+        queries = outputs["pred_logits"].shape[1]
+        sizes = outputs.get("head_sizes", [queries // 4] * 4)
+        layers = [outputs] + list(outputs.get("aux", []))
+        if "proposals" in outputs:
+            layers.append(outputs["proposals"])
+        total = 0.0
+        for i, out in enumerate(layers):
+            total = total + self._layer_loss(
+                out["pred_logits"].float(), out["pred_coords"].float(), batch,
+                out.get("head_sizes", sizes), log=(i == 0))
+        return total / len(layers)

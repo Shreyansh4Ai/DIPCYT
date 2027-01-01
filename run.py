@@ -34,6 +34,17 @@ from pipeline.optuna_search import run_optuna_search
 from pipeline.train import train_pipeline, load_checkpoint
 
 
+def _use_checkpoint_model(cfg, path):
+    """Takes architecture and input size from the checkpoint, so that any config with the
+    right data paths can evaluate it."""
+    saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True).get("config", {})
+    if "model" in saved:
+        cache = cfg.model.pretrained_cache_path
+        cfg.model = type(cfg.model)(**{**saved["model"], "pretrained_cache_path": cache})
+        cfg.data.img_size = cfg.model.img_size
+        cfg.data.min_box_pixels = saved["data"]["min_box_pixels"]
+
+
 def main():
     parser = argparse.ArgumentParser(description="DIPCYT-X40s Pipeline Runner")
     subparsers = parser.add_subparsers(dest="command", required=True, help="Command to execute")
@@ -52,7 +63,7 @@ def main():
     eval_parser = subparsers.add_parser("eval", help="Evaluate checkpoint on validation/test set")
     eval_parser.add_argument("--checkpoint", type=str, required=True, help="Path to model checkpoint")
     eval_parser.add_argument("--config", type=str, default="default_config.yaml", help="Path to config YAML")
-    eval_parser.add_argument("--conf-thresh", type=float, default=0.3, help="Confidence threshold")
+    eval_parser.add_argument("--conf-thresh", type=float, default=None, help="Confidence threshold (default: best-F1)")
     eval_parser.add_argument("--split", type=str, default="val", choices=["val", "test"], help="Dataset split")
 
     sweep_parser = subparsers.add_parser("sweep", help="Sweep confidence thresholds for optimal F1")
@@ -83,14 +94,15 @@ def main():
 
     elif args.command == "eval":
         print(f"Evaluating checkpoint: {args.checkpoint} on {args.split} split...")
-        model = FullModel(cfg.model).to(device)
+        _use_checkpoint_model(cfg, args.checkpoint)
+        model = FullModel(cfg.model, load_pretrained=False).to(device)
         load_checkpoint(model, path=args.checkpoint, device=device)
         _, val_loader, test_loader, _ = build_loaders(cfg)
         loader = val_loader if args.split == "val" else test_loader
 
         metrics = evaluate_model(model, loader, device, conf_thresh=args.conf_thresh)
         print("=" * 50)
-        print(f"Results (Confidence > {args.conf_thresh}):")
+        print(f"Results (Confidence > {metrics['threshold']}):")
         print(f"  Instance Precision : {metrics['precision']:.4f}")
         print(f"  Instance Recall    : {metrics['recall']:.4f}")
         print(f"  Instance F1        : {metrics['f1']:.4f}")
@@ -99,7 +111,8 @@ def main():
 
     elif args.command == "sweep":
         print(f"Running confidence threshold sweep on {args.split} split...")
-        model = FullModel(cfg.model).to(device)
+        _use_checkpoint_model(cfg, args.checkpoint)
+        model = FullModel(cfg.model, load_pretrained=False).to(device)
         load_checkpoint(model, path=args.checkpoint, device=device)
         _, val_loader, test_loader, _ = build_loaders(cfg)
         loader = val_loader if args.split == "val" else test_loader

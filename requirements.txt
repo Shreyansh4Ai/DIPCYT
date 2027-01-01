@@ -2,7 +2,7 @@ numpy
 opencv-python
 PyYAML
 scipy
-shapely
+shapely>=2.0
 tqdm
 torch
 optuna

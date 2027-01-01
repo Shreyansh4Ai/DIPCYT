@@ -1,15 +1,13 @@
 """
-DIPCYT-X40s — Production Training Pipeline (Hardware-Safe, Long-Run)
-====================================================================
-Engineered for unattended long-run execution on a single GPU (or CPU fallback):
-  1. Startup VRAM probe: Binary-probes GPU capacity with 20% safety margin.
-  2. Mixed Precision: torch.cuda.amp (float16/bfloat16) + GradScaler.
-  3. Gradient Accumulation: Emulates target effective batch size with micro-batches.
-  4. torch.cuda.OutOfMemoryError Guard: Catches OOM, clears cache, recovers gracefully.
-  5. NaN/Inf Guard: Skips corrupt gradient updates and logs diagnostics.
-  6. Atomic Checkpointing with Disk Cap: Retains best_model + last-k checkpoints only.
-  7. Dual Console + File Logging: Persists timestamp, GPU VRAM %, loss, LR, and ETA.
-  8. Proxy Overfit Runner: Reusable proxy budget (N=10, 800 iters) for Optuna HPO.
+DIPCYT-X40s — Training Pipeline
+================================
+  * Single GPU, CPU, or multi-GPU DistributedDataParallel (launch with torchrun).
+  * AMP (float16/bfloat16) with GradScaler, gradient accumulation.
+  * Warm-up + cosine schedule; lower learning rate for the pretrained backbone.
+  * Resumable: last.pth holds the full training state (use --resume auto).
+  * Optional wall-clock budget (train.max_hours) for session-limited machines.
+  * Exponential moving average of the weights; a new run can start from an earlier model.
+  * Best model selected by validation F1 at its best confidence threshold.
 """
 
 from __future__ import annotations
@@ -20,6 +18,7 @@ import datetime
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -29,6 +28,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
+from torch.nn.parallel import DistributedDataParallel
 from tqdm.auto import tqdm
 
 from .config import Config, HardwareConfig, TrainConfig
@@ -106,7 +106,7 @@ def probe_vram_and_batch_size(
                 })
 
             model.train()
-            with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
+            with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                 out = model(dummy_imgs)
                 loss = criterion(out, dummy_targets)
             loss.backward()
@@ -144,93 +144,85 @@ def build_optimizer_and_scheduler(
     total_steps: int,
 ) -> Tuple[torch.optim.Optimizer, Optional[Any]]:
     tcfg = cfg.train
-    params = [p for p in model.parameters() if p.requires_grad]
+    groups = {}
+    for name, p in model.named_parameters():
+        backbone = name.startswith("backbone.") and not name.startswith("backbone.c3tr.")
+        decay = p.ndim > 1 and "query_embed" not in name and "ref_points" not in name
+        groups.setdefault((backbone, decay), []).append(p)
+
+    param_groups = [
+        {
+            "params": params,
+            "lr": tcfg.lr * (tcfg.backbone_lr_mult if backbone else 1.0),
+            "weight_decay": tcfg.weight_decay if decay else 0.0,
+            "is_backbone": backbone,
+        }
+        for (backbone, decay), params in groups.items()
+    ]
 
     if tcfg.optimizer.lower() == "sgd":
-        optimizer = torch.optim.SGD(
-            params,
-            lr=tcfg.lr,
-            momentum=tcfg.sgd_momentum,
-            weight_decay=tcfg.weight_decay,
-            nesterov=True,
-        )
-    else:  # default AdamW
-        optimizer = torch.optim.AdamW(
-            params,
-            lr=tcfg.lr,
-            weight_decay=tcfg.weight_decay,
-            betas=(0.9, 0.999),
-        )
+        optimizer = torch.optim.SGD(param_groups, lr=tcfg.lr, momentum=tcfg.sgd_momentum,
+                                    nesterov=True)
+    else:
+        optimizer = torch.optim.AdamW(param_groups, lr=tcfg.lr, betas=(0.9, 0.999))
 
-    scheduler = None
-    if tcfg.scheduler == "cosine":
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimizer,
-            T_max=max(total_steps, 1),
-            eta_min=tcfg.lr * 1e-3,
-        )
-    elif tcfg.scheduler == "linear_warmup_decay":
-        warmup_steps = tcfg.warmup_steps
-        def lr_lambda(step: int) -> float:
-            if step < warmup_steps:
-                return float(step + 1) / float(max(1, warmup_steps))
-            progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
-            return max(1e-3, 1.0 - progress)
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    warmup = min(tcfg.warmup_steps, max(total_steps // 10, 0))
 
+    def lr_lambda(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / (warmup + 1)
+        progress = min((step - warmup) / max(1, total_steps - warmup), 1.0)
+        if tcfg.scheduler == "linear_warmup_decay":
+            return max(1e-2, 1.0 - progress)
+        return 1e-2 + 0.99 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     return optimizer, scheduler
+
+
+def _atomic_save(obj: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
 
 
 def save_checkpoint(
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
+    optimizer: Optional[torch.optim.Optimizer],
     scheduler: Optional[Any],
-    scaler: Optional[torch.cuda.amp.GradScaler],
+    scaler: Optional[Any],
     epoch: int,
     step: int,
     metric: float,
     path: str | Path,
     keep_last_k: int = 3,
+    extra: Optional[dict] = None,
 ) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(".tmp")
-
     ckpt = {
         "epoch": epoch,
         "step": step,
         "model_state_dict": model.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict() if optimizer else None,
         "scheduler_state_dict": scheduler.state_dict() if scheduler else None,
         "scaler_state_dict": scaler.state_dict() if scaler else None,
         "metric": metric,
+        **(extra or {}),
     }
-    torch.save(ckpt, tmp_path)
-    if path.exists():
-        bak_path = path.with_suffix(".bak")
-        if bak_path.exists():
-            bak_path.unlink()
-        path.rename(bak_path)
-    tmp_path.rename(path)
+    path = Path(path)
+    _atomic_save(ckpt, path)
 
-    if keep_last_k > 0 and path.parent.exists():
-        epoch_ckpts = sorted(
-            [p for p in path.parent.glob("epoch_*.pth") if p.name != "best_model.pth"],
-            key=lambda p: p.stat().st_mtime,
-        )
-        while len(epoch_ckpts) > keep_last_k:
-            oldest = epoch_ckpts.pop(0)
-            try:
-                oldest.unlink()
-            except Exception:
-                pass
+    if keep_last_k > 0:
+        epoch_ckpts = sorted(path.parent.glob("epoch_*.pth"), key=lambda p: p.stat().st_mtime)
+        for old in epoch_ckpts[:-keep_last_k]:
+            old.unlink(missing_ok=True)
 
 
 def load_checkpoint(
     model: nn.Module,
     optimizer: Optional[torch.optim.Optimizer] = None,
     scheduler: Optional[Any] = None,
-    scaler: Optional[torch.cuda.amp.GradScaler] = None,
+    scaler: Optional[Any] = None,
     path: str | Path = "checkpoint_best.pth",
     device: torch.device = torch.device("cpu"),
 ) -> Tuple[int, int, float]:
@@ -240,23 +232,74 @@ def load_checkpoint(
 
     ckpt = torch.load(path, map_location=device, weights_only=False)
     model.load_state_dict(ckpt["model_state_dict"])
-    if optimizer is not None and ckpt.get("optimizer_state_dict"):
-        try:
-            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        except Exception:
-            pass
-    if scheduler is not None and ckpt.get("scheduler_state_dict"):
-        try:
-            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        except Exception:
-            pass
-    if scaler is not None and ckpt.get("scaler_state_dict"):
-        try:
-            scaler.load_state_dict(ckpt["scaler_state_dict"])
-        except Exception:
-            pass
+    for obj, key in ((optimizer, "optimizer_state_dict"), (scheduler, "scheduler_state_dict"),
+                     (scaler, "scaler_state_dict")):
+        if obj is not None and ckpt.get(key):
+            obj.load_state_dict(ckpt[key])
     model.to(device)
     return ckpt.get("epoch", 0), ckpt.get("step", 0), ckpt.get("metric", 0.0)
+
+
+class ModelEMA:
+    """Exponential moving average of the weights, used for validation and best_model.pth."""
+    def __init__(self, model: nn.Module, decay: float):
+        self.module = copy.deepcopy(model).eval().requires_grad_(False)
+        self.decay, self.updates = decay, 0
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.updates += 1
+        d = self.decay * (1.0 - math.exp(-self.updates / 2000))   # follow closely at first
+        source = model.state_dict()
+        pairs = [(v, source[k]) for k, v in self.module.state_dict().items()
+                 if v.dtype.is_floating_point]
+        torch._foreach_lerp_([a for a, _ in pairs], [b for _, b in pairs], 1.0 - d)
+
+
+def initialise_from(model: FullModel, path: str | Path, log=print) -> None:
+    """Starts a new run from an earlier model: copies every tensor whose shape still fits.
+    The backbone is only copied if it has the same size."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    old_variant = ckpt.get("config", {}).get("model", {}).get("backbone_variant", "s")
+    same_backbone = old_variant == model.cfg.backbone_variant
+    target = model.state_dict()
+    used = {k: v for k, v in ckpt["model_state_dict"].items()
+            if k in target and target[k].shape == v.shape
+            and (same_backbone or not k.startswith("backbone."))}
+    if len(used) < len(target) // 4:
+        raise ValueError(f"{path} does not fit this model: only {len(used)}/{len(target)} tensors match")
+    model.load_state_dict(used, strict=False)
+    log(f"[OK] Initialised {len(used)}/{len(target)} tensors from {path}"
+        + ("" if same_backbone else f" (backbone stays pretrained YOLOv5{model.cfg.backbone_variant})"))
+
+
+def _run_name(path: str | Path) -> str:
+    state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    return state.get("config", {}).get("train", {}).get("run_name", "")
+
+
+def checkpoint_epoch(path: str | Path) -> int:
+    """Number of completed epochs in a checkpoint (memory-mapped, so tensors are not read)."""
+    return torch.load(path, map_location="cpu", weights_only=False, mmap=True)["epoch"] + 1
+
+
+def _find_resume_checkpoint(cfg: Config) -> Optional[Path]:
+    """last.pth from this session, else the most advanced one under train.resume_search_dir."""
+    local = Path(cfg.train.checkpoint_dir) / "last.pth"
+    if local.exists():
+        return local
+    root = cfg.train.resume_search_dir
+    if root and Path(root).exists():
+        found = [p for p in Path(root).rglob("last.pth") if _run_name(p) == cfg.train.run_name]
+        if found:
+            return max(found, key=checkpoint_epoch)
+    return None
+
+
+def _amp_dtype(cfg: Config) -> torch.dtype:
+    if cfg.hardware.amp_dtype == "bfloat16" and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
+    return torch.float16
 
 
 def train_one_epoch(
@@ -265,278 +308,277 @@ def train_one_epoch(
     criterion: nn.Module,
     optimizer: torch.optim.Optimizer,
     scheduler: Optional[Any],
-    scaler: Optional[torch.cuda.amp.GradScaler],
+    scaler: Optional[Any],
     device: torch.device,
     cfg: Config,
     logger: PipelineLogger,
     epoch_idx: int = 0,
     accum_steps: int = 1,
+    ema: Optional[ModelEMA] = None,
 ) -> float:
     model.train()
-    total_loss = 0.0
-    valid_batches = 0
-    nan_batches = 0
-    oom_events = 0
-
-    use_amp = cfg.hardware.use_amp and (device.type == "cuda")
-    amp_dtype = (
-        torch.bfloat16
-        if cfg.hardware.amp_dtype == "bfloat16" and torch.cuda.is_bf16_supported()
-        else torch.float16
-    )
+    total_loss, valid_batches, bad_batches = 0.0, 0, 0
+    use_amp = cfg.hardware.use_amp and device.type == "cuda"
+    is_main = int(os.environ.get("RANK", 0)) == 0
+    steps_per_epoch = len(loader) // accum_steps
 
     optimizer.zero_grad(set_to_none=True)
-    pbar = tqdm(loader, desc=f"Epoch {epoch_idx+1:02d} [Train]", leave=False)
+    pbar = tqdm(total=len(loader), desc=f"Epoch {epoch_idx+1:02d}", leave=False,
+                disable=not is_main, mininterval=10)
     t0 = time.time()
 
-    for batch_idx, (images, targets) in enumerate(pbar):
-        for retry in range(cfg.hardware.max_oom_retries):
-            try:
-                images = images.to(device, dtype=torch.float32)
-                with torch.cuda.amp.autocast(enabled=use_amp, dtype=amp_dtype):
-                    outputs = model(images)
-                    loss = criterion(outputs, targets)
-                    scaled_loss = loss / accum_steps
+    for batch_idx, (images, targets) in enumerate(loader):
+        if batch_idx >= steps_per_epoch * accum_steps:
+            break
+        images = images.to(device, dtype=torch.float32, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=use_amp, dtype=_amp_dtype(cfg)):
+            outputs = model(images)
+        loss = criterion(outputs, targets)
 
-                loss_val = float(loss.detach())
-                if math.isnan(loss_val) or math.isinf(loss_val):
-                    nan_batches += 1
-                    optimizer.zero_grad(set_to_none=True)
-                    logger.log(f"  [WARNING] [NaN/Inf Guard] Corrupted loss={loss_val} at batch {batch_idx}. Skipping update.")
-                    break
+        # A non-finite loss still runs backward (skipping it would deadlock multi-GPU
+        # training); the resulting non-finite gradients make the optimizer step be skipped.
+        loss_val = float(loss.detach())
+        if math.isfinite(loss_val):
+            total_loss += loss_val
+            valid_batches += 1
+        else:
+            bad_batches += 1
 
-                if scaler is not None and use_amp:
-                    scaler.scale(scaled_loss).backward()
-                else:
-                    scaled_loss.backward()
+        scaled = loss / accum_steps
+        (scaler.scale(scaled) if scaler else scaled).backward()
 
-                if (batch_idx + 1) % accum_steps == 0 or (batch_idx + 1) == len(loader):
-                    if cfg.train.grad_clip > 0:
-                        if scaler is not None and use_amp:
-                            scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=cfg.train.grad_clip)
+        if (batch_idx + 1) % accum_steps == 0:
+            if scaler:
+                scaler.unscale_(optimizer)
+            norm = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), cfg.train.grad_clip if cfg.train.grad_clip > 0 else 1e9)
+            stepped = True
+            if scaler:
+                before = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                stepped = scaler.get_scale() >= before
+            elif torch.isfinite(norm):
+                optimizer.step()
+            if scheduler is not None and stepped:
+                scheduler.step()
+            if ema is not None and stepped:
+                ema.update(getattr(model, "module", model))
+            optimizer.zero_grad(set_to_none=True)
 
-                    if scaler is not None and use_amp:
-                        scaler.step(optimizer)
-                        scaler.update()
-                    else:
-                        optimizer.step()
+        pbar.update(1)
+        if (batch_idx + 1) % cfg.hardware.log_every_n_steps == 0 and is_main:
+            coord, conf, pos, neg = criterion.get_log()
+            criterion.reset_log()
+            vram = (f" | peak VRAM {torch.cuda.max_memory_allocated(device)/2**30:.1f}GB"
+                    if device.type == "cuda" else "")
+            rate = (time.time() - t0) / (batch_idx + 1)
+            logger.log(
+                f"Epoch {epoch_idx+1:02d} [{batch_idx+1}/{len(loader)}] loss {loss_val:.3f} | "
+                f"coord {coord:.4f} conf {conf:.3f} p+ {pos:.2f} p- {neg:.3f} | "
+                f"lr {max(g['lr'] for g in optimizer.param_groups):.2e} | {rate:.2f}s/it{vram}")
 
-                    if scheduler is not None:
-                        scheduler.step()
+    pbar.close()
+    if bad_batches:
+        logger.log(f"  [WARNING] {bad_batches} batches with non-finite loss in epoch {epoch_idx+1}")
+    if valid_batches == 0:
+        raise RuntimeError("Every batch produced a non-finite loss; stopping.")
+    return total_loss / valid_batches
 
-                    optimizer.zero_grad(set_to_none=True)
 
-                total_loss += loss_val
-                valid_batches += 1
-                pbar.set_postfix({"loss": f"{loss_val:.4f}"})
-
-                if (batch_idx + 1) % cfg.hardware.log_every_n_steps == 0:
-                    lr_curr = optimizer.param_groups[0]["lr"]
-                    vram_str = ""
-                    if device.type == "cuda":
-                        alloc = torch.cuda.memory_allocated(device) / (1024 ** 2)
-                        total_mem = torch.cuda.get_device_properties(device).total_memory / (1024 ** 2)
-                        pct = 100.0 * alloc / total_mem
-                        vram_str = f" | VRAM: {alloc:.0f}MB/{total_mem:.0f}MB ({pct:.1f}%)"
-                    logger.log(
-                        f"Epoch {epoch_idx+1:02d} [{batch_idx+1:04d}/{len(loader):04d}] "
-                        f"Loss: {loss_val:.4f} | LR: {lr_curr:.2e}{vram_str}",
-                        console=False,
-                    )
-                break  # Successful pass, break retry loop
-
-            except (torch.cuda.OutOfMemoryError, RuntimeError, Exception) as e:
-                oom_events += 1
-                logger.log(f"  [WARNING] [OOM Guard] Caught {type(e).__name__} at batch {batch_idx}. Clearing cache (Retry {retry+1}).")
-                images = None
-                outputs = None
-                loss = None
-                scaled_loss = None
-                try:
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
-                try:
-                    optimizer.zero_grad(set_to_none=True)
-                except Exception:
-                    pass
-                if retry == cfg.hardware.max_oom_retries - 1:
-                    logger.log(f"  [ERROR] [OOM Guard] Batch {batch_idx} dropped after {cfg.hardware.max_oom_retries} retries.")
-                    break
-
-    if oom_events > 0:
-        logger.log(f"  [WARNING] Total OOM events recovered in epoch {epoch_idx+1}: {oom_events}")
-    if nan_batches > 0:
-        logger.log(f"  [WARNING] Total NaN/Inf batches skipped in epoch {epoch_idx+1}: {nan_batches}")
-
-    return total_loss / max(1, valid_batches)
+def _setup_distributed() -> Tuple[int, int, torch.device]:
+    world = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("RANK", 0))
+    if world > 1:
+        local = int(os.environ["LOCAL_RANK"])
+        torch.cuda.set_device(local)
+        # validation runs on rank 0 only; the others wait for it
+        torch.distributed.init_process_group("nccl", timeout=datetime.timedelta(hours=2))
+        return rank, world, torch.device("cuda", local)
+    return 0, 1, torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 def train_pipeline(
     cfg: Config,
     resume_path: Optional[str | Path] = None,
 ) -> FullModel:
-    """Production training pipeline with baseline matching and safety guards."""
-    logger = PipelineLogger(cfg.hardware.log_file)
+    """Trains, validates every epoch and keeps last.pth / best_model.pth."""
+    start_time = time.time()
+    rank, world, device = _setup_distributed()
+    is_main = rank == 0
+    logger = PipelineLogger(cfg.hardware.log_file if is_main else None)
+    if not is_main:
+        logger.log = lambda *a, **k: None
 
     torch.manual_seed(cfg.train.seed)
     np.random.seed(cfg.train.seed)
     random.seed(cfg.train.seed)
+    logger.log(f"Device: {torch.cuda.get_device_name(device) if device.type == 'cuda' else 'CPU'}"
+               f" × {world}")
 
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-        logger.log(f"[OK] Using GPU: {torch.cuda.get_device_name(0)}")
-    else:
-        device = torch.device("cpu")
-        logger.log("[WARNING] CUDA is NOT available. Running on CPU (slowdown expected).", console=True)
+    if str(resume_path) == "auto":
+        resume_path = _find_resume_checkpoint(cfg)
+        logger.log(f"Auto-resume: {resume_path or 'no checkpoint found, starting fresh'}")
 
-    model = FullModel(cfg.model).to(device)
-    if cfg.model.enable_gradient_checkpointing:
-        model.enable_gradient_checkpointing(True)
+    if world > 1 and not is_main:
+        torch.distributed.barrier()          # rank 0 downloads weights / builds caches first
+    model = FullModel(cfg.model, load_pretrained=not resume_path)
+    if cfg.train.init_from and not resume_path:
+        initialise_from(model, cfg.train.init_from, logger.log)
+    model = model.to(device)
+    train_loader, val_loader, _, _ = build_loaders(cfg, rank=rank, world_size=world)
+    if world > 1 and is_main:
+        torch.distributed.barrier()
 
     criterion = PolygonHungarianLoss(loss_cfg=cfg.loss, matcher_cfg=cfg.matcher)
 
-    if cfg.hardware.auto_probe_vram and device.type == "cuda":
+    if cfg.hardware.auto_probe_vram and device.type == "cuda" and world == 1:
         micro_bs, accum_steps = probe_vram_and_batch_size(model, cfg, device, logger)
         cfg.hardware.micro_batch_size = micro_bs
         cfg.hardware.gradient_accumulation_steps = accum_steps
-        import gc
-        gc.collect()
-        torch.cuda.empty_cache()
+        train_loader, val_loader, _, _ = build_loaders(cfg)
     else:
         micro_bs = cfg.hardware.micro_batch_size
         accum_steps = cfg.hardware.gradient_accumulation_steps
 
-    train_loader, val_loader, test_loader, _ = build_loaders(cfg)
+    steps_per_epoch = len(train_loader) // accum_steps
+    if steps_per_epoch == 0:
+        raise ValueError("Training set is smaller than one effective batch.")
+    optimizer, scheduler = build_optimizer_and_scheduler(
+        model, cfg, steps_per_epoch * cfg.train.num_epochs)
+    use_amp = cfg.hardware.use_amp and device.type == "cuda"
+    scaler = torch.amp.GradScaler("cuda") if use_amp and _amp_dtype(cfg) == torch.float16 else None
 
-    start_epoch = 0
-    best_f1 = -1.0
-    ckpt_dict = None
+    ema = ModelEMA(model, cfg.train.ema_decay) if is_main and cfg.train.ema_decay > 0 else None
+
+    start_epoch, best_f1, last_duration = 0, -1.0, 0.0
     if resume_path:
         path = Path(resume_path)
-        if not path.exists():
-            raise FileNotFoundError(f"Checkpoint not found at {path}")
-        ckpt_dict = torch.load(path, map_location=device, weights_only=False)
-        model.load_state_dict(ckpt_dict["model_state_dict"])
-        saved_epoch = ckpt_dict.get("epoch", 0)
-        best_f1 = ckpt_dict.get("metric", -1.0)
-        start_epoch = saved_epoch + 1
-        model.to(device)
+        epoch, step, _ = load_checkpoint(model, optimizer, scheduler, scaler, path=path, device=device)
+        state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        start_epoch = epoch + 1
+        # the LR schedule is a function of the step count, so both must stay the same
+        old_epochs = state.get("config", {}).get("train", {}).get("num_epochs", cfg.train.num_epochs)
+        if old_epochs != cfg.train.num_epochs or step != start_epoch * steps_per_epoch:
+            raise ValueError(
+                f"{path} was trained with num_epochs={old_epochs} and {step // start_epoch} steps/epoch, "
+                f"but this run has num_epochs={cfg.train.num_epochs} and {steps_per_epoch} steps/epoch. "
+                f"Use the same num_epochs, batch size and number of GPUs.")
+        # otherwise every session would repeat the first epochs' shuffling and augmentation
+        if train_loader.generator is not None:
+            train_loader.generator.manual_seed(cfg.train.seed + rank + 1000 * start_epoch)
+        best_f1 = state.get("best_f1", state.get("metric", -1.0))
+        last_duration = state.get("epoch_seconds", 0.0)
+        if ema is not None:
+            ema.module.load_state_dict(state.get("ema_state_dict") or state["model_state_dict"])
+            ema.updates = state.get("ema_updates", 0)
+        previous_best = path.parent / "best_model.pth"
+        target = Path(cfg.train.checkpoint_dir) / "best_model.pth"
+        if is_main and previous_best.exists() and previous_best.resolve() != target.resolve():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(previous_best, target)
+        old_history = path.parent / "history.csv"
+        new_history = Path(cfg.train.checkpoint_dir) / "history.csv"
+        if is_main and old_history.exists() and not new_history.exists():
+            new_history.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(old_history, new_history)
+        logger.log(f"[OK] Resumed from {path}: next epoch {start_epoch+1}, best F1 {best_f1:.4f}")
 
-    if cfg.train.backbone_unfreeze_epoch > start_epoch:
-        model.freeze_backbone()
-        logger.log(f"Backbone frozen until epoch {cfg.train.backbone_unfreeze_epoch}")
-    else:
-        model.unfreeze_backbone()
-        logger.log("Backbone is unfrozen (end-to-end training active)")
-
-    remaining_steps = (len(train_loader) // accum_steps) * max(1, cfg.train.num_epochs - start_epoch)
-    optimizer, scheduler = build_optimizer_and_scheduler(model, cfg, remaining_steps)
-    use_amp = cfg.hardware.use_amp and (device.type == "cuda")
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp) if use_amp else None
-
-    if ckpt_dict is not None:
-        if not getattr(cfg.train, "reset_optimizer", False) and ckpt_dict.get("optimizer_state_dict"):
-            try:
-                optimizer.load_state_dict(ckpt_dict["optimizer_state_dict"])
-            except Exception:
-                pass
-        else:
-            for pg in optimizer.param_groups:
-                scale = pg.get("lr_scale", 1.0)
-                pg["lr"] = cfg.train.lr * scale
-                pg["initial_lr"] = cfg.train.lr * scale
-
-        if not getattr(cfg.train, "reset_optimizer", False) and ckpt_dict.get("scheduler_state_dict") and scheduler is not None:
-            try:
-                scheduler.load_state_dict(ckpt_dict["scheduler_state_dict"])
-            except Exception:
-                pass
-
-        if ckpt_dict.get("scaler_state_dict") and scaler is not None:
-            try:
-                scaler.load_state_dict(ckpt_dict["scaler_state_dict"])
-            except Exception:
-                pass
-        logger.log(f"[OK] Resumed training from {resume_path} (resuming at Epoch {start_epoch+1:02d}, best F1: {best_f1:.4f})")
+    wrapped = model
+    if world > 1:
+        wrapped = DistributedDataParallel(model, device_ids=[device.index],
+                                          broadcast_buffers=False)
 
     ckpt_dir = Path(cfg.train.checkpoint_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
     logger.log("=" * 60)
-    logger.log(f"Starting Production Training: {cfg.train.num_epochs} Epochs")
-    logger.log(f"  Optimizer: {cfg.train.optimizer} | LR: {cfg.train.lr:.2e} | Scheduler: {cfg.train.scheduler}")
-    logger.log(f"  Micro-Batch: {micro_bs} | Accumulation: {accum_steps} | Effective Batch: {micro_bs * accum_steps}")
-    logger.log(f"  AMP Enabled: {use_amp} | Workers: {cfg.hardware.num_workers}")
-    logger.log(f"  Training Samples: {len(train_loader.dataset):,} | Validation Samples: {len(val_loader.dataset):,}")
+    logger.log(f"Epochs {start_epoch+1}..{cfg.train.num_epochs} | batch {micro_bs} × {world} GPU "
+               f"× accum {accum_steps} = {micro_bs * world * accum_steps} | "
+               f"{steps_per_epoch} optimizer steps/epoch")
+    logger.log(f"LR {cfg.train.lr:.1e} (backbone ×{cfg.train.backbone_lr_mult}) | AMP {use_amp}")
+    logger.log(f"Train images {len(train_loader.dataset):,} | Val images {len(val_loader.dataset):,}")
     logger.log("=" * 60)
 
     for epoch in range(start_epoch, cfg.train.num_epochs):
-        if cfg.train.backbone_unfreeze_epoch > 0 and epoch == cfg.train.backbone_unfreeze_epoch:
-            model.unfreeze_backbone()
-            remaining_steps = (len(train_loader) // accum_steps) * (cfg.train.num_epochs - epoch)
-            optimizer, scheduler = build_optimizer_and_scheduler(model, cfg, remaining_steps)
-            logger.log(f"[OK] Epoch {epoch+1:02d}: Backbone unfrozen, optimizer rebuilt.")
+        if cfg.train.max_hours > 0:
+            elapsed = time.time() - start_time
+            if elapsed + 1.1 * last_duration > cfg.train.max_hours * 3600:
+                logger.log(f"Time budget of {cfg.train.max_hours}h reached after {elapsed/3600:.1f}h. "
+                           f"Re-run with --resume auto to continue.")
+                break
+        epoch_start = time.time()
+        if train_loader.sampler is not None and hasattr(train_loader.sampler, "set_epoch"):
+            train_loader.sampler.set_epoch(epoch)
+        # frozen = zero learning rate, which keeps DDP's parameter set unchanged
+        if epoch < cfg.train.backbone_unfreeze_epoch:
+            frozen_lrs = []
+            for i, g in enumerate(optimizer.param_groups):
+                if g["is_backbone"]:
+                    g["lr"] = 0.0
+                    frozen_lrs.append(i)
+            scheduler_base = list(scheduler.base_lrs)
+            for i in frozen_lrs:
+                scheduler.base_lrs[i] = 0.0
+        else:
+            scheduler_base = None
 
         epoch_loss = train_one_epoch(
-            model=model,
-            loader=train_loader,
-            criterion=criterion,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            scaler=scaler,
-            device=device,
-            cfg=cfg,
-            logger=logger,
-            epoch_idx=epoch,
-            accum_steps=accum_steps,
+            model=wrapped, loader=train_loader, criterion=criterion, optimizer=optimizer,
+            scheduler=scheduler, scaler=scaler, device=device, cfg=cfg, logger=logger,
+            epoch_idx=epoch, accum_steps=accum_steps, ema=ema,
         )
+        if scheduler_base is not None:
+            scheduler.base_lrs = scheduler_base
 
-        val_metrics = evaluate_model(model, val_loader, device)
-        f1 = val_metrics["f1"]
-        area_f1 = val_metrics["area_f1"]
+        if is_main:
+            eval_model = ema.module if ema is not None else model
+            metrics = evaluate_model(eval_model, val_loader, device)
+            f1 = metrics["f1"]
+            improved = f1 > best_f1
+            best_f1 = max(best_f1, f1)
+            last_duration = time.time() - epoch_start
+            logger.log(
+                f"Epoch {epoch+1:02d}/{cfg.train.num_epochs} | loss {epoch_loss:.3f} | "
+                f"val P {metrics['precision']:.4f} R {metrics['recall']:.4f} F1 {f1:.4f} "
+                f"@conf {metrics['threshold']:.2f} | area F1 {metrics['area_f1']:.4f} | "
+                f"{last_duration/60:.1f} min")
+            hours_left = (cfg.train.num_epochs - epoch - 1) * last_duration / 3600
+            sessions = (f" (~{math.ceil(hours_left / cfg.train.max_hours)} more session(s) of "
+                        f"{cfg.train.max_hours:.1f}h, including the rest of this one)"
+                        if cfg.train.max_hours > 0 and hours_left > 0 else "")
+            logger.log(f"  Training time left: ~{hours_left:.1f}h{sessions}")
 
-        log_msg = (
-            f"Epoch {epoch+1:02d}/{cfg.train.num_epochs:02d} | "
-            f"Loss: {epoch_loss:.4f} | "
-            f"Val P: {val_metrics['precision']:.4f} R: {val_metrics['recall']:.4f} F1: {f1:.4f} | "
-            f"Paper Area F1: {area_f1:.4f}"
-        )
-        logger.log(log_msg)
+            history = ckpt_dir / "history.csv"
+            history.parent.mkdir(parents=True, exist_ok=True)
+            write_header = not history.exists()
+            with open(history, "a", encoding="utf-8") as f:
+                if write_header:
+                    f.write("epoch,loss,precision,recall,f1,threshold,area_f1\n")
+                f.write(f"{epoch+1},{epoch_loss:.5f},{metrics['precision']:.5f},"
+                        f"{metrics['recall']:.5f},{f1:.5f},{metrics['threshold']:.2f},"
+                        f"{metrics['area_f1']:.5f}\n")
 
-        if f1 > best_f1:
-            best_f1 = f1
-            save_checkpoint(
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                scaler=scaler,
-                epoch=epoch,
-                step=(epoch + 1) * len(train_loader),
-                metric=f1,
-                path=ckpt_dir / "best_model.pth",
-                keep_last_k=cfg.hardware.keep_last_k_checkpoints,
-            )
-            logger.log(f"  [BEST] New best model saved! (Val F1: {best_f1:.4f})")
+            extra = {"best_f1": best_f1, "threshold": metrics["threshold"],
+                     "config": cfg.to_dict(), "epoch_seconds": last_duration}
+            step = (epoch + 1) * steps_per_epoch
+            if (epoch + 1) % cfg.train.save_every_epoch == 0:
+                save_checkpoint(model, optimizer, scheduler, scaler, epoch, step, f1,
+                                ckpt_dir / "last.pth", keep_last_k=0, extra={
+                                    **extra,
+                                    "ema_state_dict": ema.module.state_dict() if ema else None,
+                                    "ema_updates": ema.updates if ema else 0})
+            if improved:
+                save_checkpoint(eval_model, None, None, None, epoch, step, f1,
+                                ckpt_dir / "best_model.pth", keep_last_k=0, extra=extra)
+                logger.log(f"  [BEST] saved (val F1 {f1:.4f})")
 
-        if (epoch + 1) % cfg.train.save_every_epoch == 0:
-            save_checkpoint(
-                model=model,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                scaler=scaler,
-                epoch=epoch,
-                step=(epoch + 1) * len(train_loader),
-                metric=f1,
-                path=ckpt_dir / f"epoch_{epoch+1:03d}.pth",
-                keep_last_k=cfg.hardware.keep_last_k_checkpoints,
-            )
+        if world > 1:
+            shared = torch.tensor([last_duration], device=device)
+            torch.distributed.broadcast(shared, src=0)
+            last_duration = float(shared)
 
-    logger.log("=" * 65)
-    logger.log(f"Training Complete! Peak Validation F1: {best_f1:.4f}")
-    logger.log("=" * 65)
+    logger.log(f"Done. Best validation F1: {best_f1:.4f}")
+    if world > 1:
+        torch.distributed.destroy_process_group()
     return model
 
 
@@ -556,15 +598,24 @@ def run_proxy_trial(
     np.random.seed(cfg.train.seed)
     random.seed(cfg.train.seed)
 
-    model = FullModel(cfg.model).to(device)
+    model = FullModel(cfg.model)
+    if cfg.train.init_from:
+        initialise_from(model, cfg.train.init_from)
+    model = model.to(device)
     criterion = PolygonHungarianLoss(loss_cfg=cfg.loss, matcher_cfg=cfg.matcher)
 
     from .dataset import COCOTextAnnotationStore, COCOTextDataset
     ann_store = COCOTextAnnotationStore(cfg.data.ann_file)
-    train_ids, val_ids, _ = ann_store.get_splits(seed=cfg.train.seed)
+    train_ids, _, _ = ann_store.get_splits(seed=cfg.train.seed)
 
-    proxy_ids = train_ids[:cfg.train.proxy_num_images]
-    val_proxy_ids = val_ids[:max(cfg.train.proxy_num_images, 10)]
+    def has_target(img_id: str) -> bool:
+        info = ann_store.imgs[img_id]
+        return any(a["legible"] and max(a["bbox"][2] / info["width"], a["bbox"][3] / info["height"])
+                   * cfg.model.img_size >= 2 * cfg.data.min_box_pixels
+                   for a in ann_store.img_to_anns[img_id])
+
+    proxy_ids = [i for i in train_ids if has_target(i)][:cfg.train.proxy_num_images]
+    val_proxy_ids = proxy_ids   # overfit test: score on the images being fitted
 
     proxy_train_dataset = COCOTextDataset(
         img_ids=proxy_ids,
@@ -608,7 +659,7 @@ def run_proxy_trial(
     )
 
     use_amp = cfg.hardware.use_amp and (device.type == "cuda")
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp) if use_amp else None
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if use_amp else None
 
     num_iters = cfg.train.proxy_num_iters
     log_every = cfg.train.proxy_log_every
@@ -626,7 +677,7 @@ def run_proxy_trial(
             images = images.to(device, dtype=torch.float32)
             optimizer.zero_grad(set_to_none=True)
 
-            with torch.cuda.amp.autocast(enabled=use_amp):
+            with torch.amp.autocast("cuda", enabled=use_amp):
                 outputs = model(images)
                 loss = criterion(outputs, targets)
 
@@ -657,6 +708,10 @@ def run_proxy_trial(
         if it % log_every == 0 or it == num_iters:
             val_metrics = evaluate_model(model, val_loader, device)
             f1 = val_metrics["f1"]
+            print(f"  iter {it}/{num_iters} loss {loss_val:.3f} | P {val_metrics['precision']:.3f} "
+                  f"R {val_metrics['recall']:.3f} F1 {f1:.3f} @conf {val_metrics['threshold']:.2f}")
+            if trial is None and f1 >= 0.95:
+                break                       # memorised: nothing more to prove
             if trial is not None:
                 trial.report(f1, step=it)
                 if trial.should_prune():
@@ -670,7 +725,7 @@ def run_proxy_trial(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DIPCYT-X40s Production Training")
     parser.add_argument("--config", type=str, default=None, help="Path to config YAML")
-    parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint")
+    parser.add_argument("--resume", type=str, default=None, help="Checkpoint path, or 'auto'")
     args = parser.parse_args()
 
     cfg = Config.from_yaml(args.config) if args.config else Config()

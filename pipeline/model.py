@@ -1,15 +1,10 @@
 """
 DIPCYT-X40s — Model
 ====================
-Architecture extracted verbatim from coco-dipcyt-x40s.ipynb cells 23, 27, 29, 32, 36.
-Logic is unchanged; notebook diagnostics/prints removed.
-
-Components
-----------
-- TPHYOLOv5PlusPlus  (backbone: Focus → PartialConv → CSPDarknet53 + C3TR)
+- TPHYOLOv5PlusPlus  (Focus stem → PartialConv → CSPDarknet → SPPF → C3TR), strides 8/16/32
 - FPCBAM             (Fourier Positional Convolutional Block Attention Module)
-- PANet              (Path Aggregation Network with Swin Transformer blocks)
-- TransformerPolygonHead  (encoder + decoder + anchor-relative polygon regression)
+- PANet              (Path Aggregation Network with Swin Transformer blocks), strides 8/16/32/64
+- TransformerPolygonHead  (encoder + decoder, anchor-conditioned polygon regression)
 - FullModel          (backbone → PANet → 4 heads on D1-D4)
 """
 
@@ -25,56 +20,84 @@ import torch.nn.functional as F
 from .config import ModelConfig
 
 
-class StdConvBlock(nn.Module):
-    """Conv2d + GroupNorm + SiLU."""
-    def __init__(self, in_c: int, out_c: int, k: int = 3, s: int = 1, p: int = 1):
+class FrozenBatchNorm2d(nn.Module):
+    """BatchNorm with fixed statistics and affine terms (keeps pretrained YOLOv5 features
+    intact and independent of the per-GPU batch size)."""
+    def __init__(self, num_features: int, eps: float = 1e-3):
         super().__init__()
-        num_groups = min(32, out_c) if out_c % min(32, out_c) == 0 else 1
+        self.eps = eps
+        self.register_buffer("weight", torch.ones(num_features))
+        self.register_buffer("bias", torch.zeros(num_features))
+        self.register_buffer("running_mean", torch.zeros(num_features))
+        self.register_buffer("running_var", torch.ones(num_features))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scale = self.weight * (self.running_var + self.eps).rsqrt()
+        shift = self.bias - self.running_mean * scale
+        return x * scale.view(1, -1, 1, 1).to(x.dtype) + shift.view(1, -1, 1, 1).to(x.dtype)
+
+
+def _make_norm(channels: int, frozen_bn: bool) -> nn.Module:
+    if frozen_bn:
+        return FrozenBatchNorm2d(channels)
+    num_groups = min(32, channels) if channels % min(32, channels) == 0 else 1
+    return nn.GroupNorm(num_groups, channels)
+
+
+class StdConvBlock(nn.Module):
+    """Conv2d + norm (GroupNorm, or frozen BatchNorm in a pretrained backbone) + SiLU."""
+    def __init__(self, in_c: int, out_c: int, k: int = 3, s: int = 1, p: int = 1,
+                 frozen_bn: bool = False):
+        super().__init__()
         self.conv = nn.Conv2d(in_c, out_c, k, s, p, bias=False)
-        self.norm = nn.GroupNorm(num_groups, out_c)
-        self.act  = nn.SiLU(inplace=True)
+        self.norm = _make_norm(out_c, frozen_bn)
+        self.act  = nn.SiLU()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.act(self.norm(self.conv(x)))
 
 
 class PartialConv2d(nn.Module):
-    """Partial convolution for handling occluded/missing regions.
-    Mask defaults to all-ones (no occlusion) when not provided."""
-    def __init__(self, in_c: int, out_c: int, k: int = 3, s: int = 1, p: int = 1):
+    """Partial convolution (paper Eq. 1): W^T(X*M) * sum(1)/sum(M), zero where sum(M)=0.
+    Mask defaults to all-ones (no occlusion), which only re-weights the image border."""
+    def __init__(self, in_c: int, out_c: int, k: int = 3, s: int = 1, p: int = 1,
+                 frozen_bn: bool = False):
         super().__init__()
-        num_groups = min(32, out_c) if out_c % min(32, out_c) == 0 else 1
-        self.conv      = nn.Conv2d(in_c, out_c, k, s, p, bias=False)
-        self.mask_conv  = nn.Conv2d(in_c, out_c, k, s, p, bias=False)
-        nn.init.constant_(self.mask_conv.weight, 1.0)
-        for p_ in self.mask_conv.parameters():
-            p_.requires_grad = False
-        self.norm = nn.GroupNorm(num_groups, out_c)
-        self.act  = nn.SiLU(inplace=True)
+        self.conv = nn.Conv2d(in_c, out_c, k, s, p, bias=False)
+        self.register_buffer("mask_kernel", torch.ones(1, 1, k, k), persistent=False)
+        self.stride, self.padding, self.window = s, p, float(k * k)
+        self.norm = _make_norm(out_c, frozen_bn)
+        self.act  = nn.SiLU()
 
     def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         if mask is None:
-            mask = torch.ones_like(x)
+            mask = x.new_ones(x.shape[0], 1, *x.shape[-2:])
+        else:
+            mask = mask.amax(dim=1, keepdim=True).to(x.dtype)
         with torch.no_grad():
-            mask_out = self.mask_conv(mask)
-        out = self.conv(x * mask) / mask_out.clamp(min=1e-4)
-        return self.act(self.norm(out))
+            valid = F.conv2d(mask.float(), self.mask_kernel, stride=self.stride,
+                             padding=self.padding)
+            ratio = (self.window / valid.clamp(min=1.0)) * (valid > 0)
+        out = self.conv(x * mask)
+        return self.act(self.norm(out * ratio.to(out.dtype)))
 
 
 class PConvBlock(nn.Module):
-    def __init__(self, in_c: int, out_c: int, k: int = 3, s: int = 1, p: int = 1):
+    def __init__(self, in_c: int, out_c: int, k: int = 3, s: int = 1, p: int = 1,
+                 frozen_bn: bool = False):
         super().__init__()
-        self.pconv = PartialConv2d(in_c, out_c, k, s, p)
+        self.pconv = PartialConv2d(in_c, out_c, k, s, p, frozen_bn=frozen_bn)
 
     def forward(self, x: torch.Tensor, mask: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self.pconv(x, mask)
 
 
 class Focus(nn.Module):
-    """Space-to-depth (YOLOv5 Focus): 4× sub-sampling via pixel shuffle → 1×1 conv."""
-    def __init__(self, in_c: int, out_c: int):
+    """Space-to-depth followed by a 3×3 conv. Together this is mathematically the same
+    operator as YOLOv5's 6×6 stride-2 stem, so the pretrained stem weights load exactly."""
+    def __init__(self, in_c: int, out_c: int, frozen_bn: bool = False):
         super().__init__()
-        self.conv = StdConvBlock(in_c * 4, out_c, k=1, s=1, p=0)
+        self.conv = StdConvBlock(in_c * 4, out_c, k=3, s=1, p=1, frozen_bn=frozen_bn)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = torch.cat([
@@ -88,10 +111,10 @@ class Focus(nn.Module):
 
 class Bottleneck(nn.Module):
     """Bottleneck with residual skip connection (matches YOLOv5)."""
-    def __init__(self, channels: int):
+    def __init__(self, channels: int, frozen_bn: bool = False):
         super().__init__()
-        self.cv1 = StdConvBlock(channels, channels, k=1, s=1, p=0)
-        self.cv2 = StdConvBlock(channels, channels, k=3, s=1, p=1)
+        self.cv1 = StdConvBlock(channels, channels, k=1, s=1, p=0, frozen_bn=frozen_bn)
+        self.cv2 = StdConvBlock(channels, channels, k=3, s=1, p=1, frozen_bn=frozen_bn)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x + self.cv2(self.cv1(x))
@@ -99,13 +122,13 @@ class Bottleneck(nn.Module):
 
 class C3Block(nn.Module):
     """CSP Bottleneck with 3 convolutions."""
-    def __init__(self, in_c: int, out_c: int, num_blocks: int = 1):
+    def __init__(self, in_c: int, out_c: int, num_blocks: int = 1, frozen_bn: bool = False):
         super().__init__()
         mid         = out_c // 2
-        self.cv1    = StdConvBlock(in_c,    mid,   k=1, s=1, p=0)
-        self.cv2    = StdConvBlock(in_c,    mid,   k=1, s=1, p=0)
-        self.cv3    = StdConvBlock(mid * 2, out_c, k=1, s=1, p=0)
-        self.blocks = nn.Sequential(*[Bottleneck(mid) for _ in range(num_blocks)])
+        self.cv1    = StdConvBlock(in_c,    mid,   k=1, s=1, p=0, frozen_bn=frozen_bn)
+        self.cv2    = StdConvBlock(in_c,    mid,   k=1, s=1, p=0, frozen_bn=frozen_bn)
+        self.cv3    = StdConvBlock(mid * 2, out_c, k=1, s=1, p=0, frozen_bn=frozen_bn)
+        self.blocks = nn.Sequential(*[Bottleneck(mid, frozen_bn) for _ in range(num_blocks)])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y1 = self.blocks(self.cv1(x))
@@ -115,11 +138,11 @@ class C3Block(nn.Module):
 
 class SPPF(nn.Module):
     """Spatial Pyramid Pooling — Fast."""
-    def __init__(self, in_c: int, out_c: int, k: int = 5):
+    def __init__(self, in_c: int, out_c: int, k: int = 5, frozen_bn: bool = False):
         super().__init__()
         mid       = in_c // 2
-        self.cv1  = StdConvBlock(in_c,    mid,   k=1, s=1, p=0)
-        self.cv2  = StdConvBlock(mid * 4, out_c, k=1, s=1, p=0)
+        self.cv1  = StdConvBlock(in_c,    mid,   k=1, s=1, p=0, frozen_bn=frozen_bn)
+        self.cv2  = StdConvBlock(mid * 4, out_c, k=1, s=1, p=0, frozen_bn=frozen_bn)
         self.pool = nn.MaxPool2d(kernel_size=k, stride=1, padding=k // 2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -145,14 +168,15 @@ class TransformerEncoderBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         n           = self.norm1(x)
-        attn_out, _ = self.attn(n, n, n)
+        attn_out, _ = self.attn(n, n, n, need_weights=False)
         x           = x + attn_out
         x           = x + self.ff(self.norm2(x))
         return x
 
 
 class C3TR(nn.Module):
-    """CSP Bottleneck with Transformer encoder layers (replaces CNN bottleneck)."""
+    """CSP Bottleneck with Transformer encoder layers, added as a zero-initialised residual
+    so that the pretrained backbone features are unchanged at the start of training."""
     def __init__(self, in_c: int, out_c: int, num_heads: int = 8, num_layers: int = 3):
         super().__init__()
         mid      = out_c // 2
@@ -162,6 +186,7 @@ class C3TR(nn.Module):
         self.trs = nn.Sequential(*[
             TransformerEncoderBlock(mid, num_heads) for _ in range(num_layers)
         ])
+        self.gamma = nn.Parameter(torch.full((1,), 0.1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, C, H, W = x.shape
@@ -170,36 +195,43 @@ class C3TR(nn.Module):
         tokens = self.trs(tokens)
         y1     = tokens.permute(0, 2, 1).reshape(B, -1, H, W)
         y2     = self.cv2(x)
-        return self.cv3(torch.cat([y1, y2], dim=1))
+        return x + self.gamma * self.cv3(torch.cat([y1, y2], dim=1))
+
+
+# YOLOv5 size -> (width of the stem, bottlenecks in the four C3 stages)
+BACKBONE_VARIANTS = {"s": (32, (1, 2, 3, 1)), "m": (48, (2, 4, 6, 2)), "l": (64, (3, 6, 9, 3))}
 
 
 class TPHYOLOv5PlusPlus(nn.Module):
-    """TPH-YOLOv5++ backbone: Focus → 2×PartialConv → CSPDarknet53 → SPPF → C3TR.
-    Outputs P3 (256, 40×40), P4 (512, 20×20), P5 (512, 20×20)."""
-    def __init__(self):
+    """YOLOv5 backbone (Focus stem, PartialConv in the first two downsampling layers)
+    plus a transformer block. Outputs P3, P4, P5 at strides 8, 16, 32 with 4w, 8w, 16w
+    channels, where w is the stem width of the chosen variant."""
+    def __init__(self, frozen_bn: bool = False, variant: str = "s"):
         super().__init__()
-        self.focus  = Focus(3, 32)
-        self.pconv1 = PConvBlock(32,  64,  k=3, s=2, p=1)
-        self.c3_1   = C3Block(64,  64,  num_blocks=3)
-        self.pconv2 = PConvBlock(64,  128, k=3, s=2, p=1)
-        self.c3_2   = C3Block(128, 128, num_blocks=9)
-        self.conv1  = StdConvBlock(128, 256, k=3, s=2, p=1)
-        self.c3_3   = C3Block(256, 256, num_blocks=9)
-        self.conv2  = StdConvBlock(256, 512, k=3, s=2, p=1)
-        self.sppf   = SPPF(512, 512, k=5)
-        self.c3tr   = C3TR(512, 512, num_heads=8, num_layers=3)
+        if variant not in BACKBONE_VARIANTS:
+            raise ValueError(f"backbone_variant must be one of {list(BACKBONE_VARIANTS)}, got {variant!r}")
+        fb = frozen_bn
+        w, n = BACKBONE_VARIANTS[variant]
+        self.out_channels = [4 * w, 8 * w, 16 * w]
+        self.focus  = Focus(3, w, frozen_bn=fb)
+        self.pconv1 = PConvBlock(w, 2 * w, k=3, s=2, p=1, frozen_bn=fb)
+        self.c3_1   = C3Block(2 * w, 2 * w, num_blocks=n[0], frozen_bn=fb)
+        self.pconv2 = PConvBlock(2 * w, 4 * w, k=3, s=2, p=1, frozen_bn=fb)
+        self.c3_2   = C3Block(4 * w, 4 * w, num_blocks=n[1], frozen_bn=fb)
+        self.conv1  = StdConvBlock(4 * w, 8 * w, k=3, s=2, p=1, frozen_bn=fb)
+        self.c3_3   = C3Block(8 * w, 8 * w, num_blocks=n[2], frozen_bn=fb)
+        self.conv2  = StdConvBlock(8 * w, 16 * w, k=3, s=2, p=1, frozen_bn=fb)
+        self.c3_4   = C3Block(16 * w, 16 * w, num_blocks=n[3], frozen_bn=fb)
+        self.sppf   = SPPF(16 * w, 16 * w, k=5, frozen_bn=fb)
+        self.c3tr   = C3TR(16 * w, 16 * w, num_heads=8, num_layers=3)
 
     def forward(self, x: torch.Tensor):
-        x  = self.focus(x)       # [B,  32, 320, 320]
-        x  = self.pconv1(x)      # [B,  64, 160, 160]
-        x  = self.c3_1(x)        # [B,  64, 160, 160]
-        x  = self.pconv2(x)      # [B, 128,  80,  80]
-        p2 = self.c3_2(x)        # [B, 128,  80,  80]
-        x  = self.conv1(p2)      # [B, 256,  40,  40]
-        p3 = self.c3_3(x)        # [B, 256,  40,  40]  → P3
-        p4 = self.conv2(p3)      # [B, 512,  20,  20]  → P4
-        x  = self.sppf(p4)       # [B, 512,  20,  20]
-        p5 = self.c3tr(x)        # [B, 512,  20,  20]  → P5
+        x  = self.pconv1(self.focus(x))                 # stride 4
+        x  = self.pconv2(self.c3_1(x))
+        p3 = self.c3_2(x)                               # stride 8
+        p4 = self.c3_3(self.conv1(p3))                  # stride 16
+        x  = self.sppf(self.c3_4(self.conv2(p4)))
+        p5 = self.c3tr(x)                               # stride 32
         return p3, p4, p5
 
 
@@ -300,7 +332,6 @@ class WindowAttention(nn.Module):
     def __init__(self, dim: int, window_size: int, num_heads: int):
         super().__init__()
         self.num_heads = num_heads
-        self.scale = (dim // num_heads) ** -0.5
         self.relative_position_bias_table = nn.Parameter(
             torch.zeros((2 * window_size - 1) ** 2, num_heads))
         ch = torch.arange(window_size)
@@ -321,17 +352,12 @@ class WindowAttention(nn.Module):
         qkv = (self.qkv(x).reshape(B_, N, 3, self.num_heads, C // self.num_heads)
                .permute(2, 0, 3, 1, 4))
         q, k, v = qkv[0], qkv[1], qkv[2]
-        attn = (q * self.scale) @ k.transpose(-2, -1)
         bias = (self.relative_position_bias_table[self.rpi.view(-1)]
-                .view(N, N, -1).permute(2, 0, 1))
-        attn = attn + bias.unsqueeze(0)
+                .view(N, N, -1).permute(2, 0, 1)).unsqueeze(0)
         if mask is not None:
-            nW   = mask.shape[0]
-            attn = (attn.view(B_ // nW, nW, self.num_heads, N, N)
-                    + mask.unsqueeze(1).unsqueeze(0))
-            attn = attn.view(-1, self.num_heads, N, N)
-        attn = attn.softmax(dim=-1)
-        x = (attn @ v).transpose(1, 2).reshape(B_, N, C)
+            bias = (bias + mask.unsqueeze(1)).repeat(B_ // mask.shape[0], 1, 1, 1)
+        x = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
+        x = x.transpose(1, 2).reshape(B_, N, C)
         return self.proj(x)
 
 
@@ -424,6 +450,7 @@ class PANet(nn.Module):
             FPCBAM(gate_channels=C, reduction_ratio=fpcbam_reduction, use_pam=True),
         ])
         self.td_p5_tran = TranBlock(C, nhead=8)
+        self.d1_tran    = TranBlock(C, nhead=8)
         self.td_c3      = nn.ModuleList([C3Block(C, C, num_blocks=3) for _ in range(2)])
         self.td_fuse    = nn.ModuleList([BNSequential(C * 2, C) for _ in range(2)])
 
@@ -438,175 +465,205 @@ class PANet(nn.Module):
         lats = [lat(f) for lat, f in zip(self.laterals, features)]
         lats = [self.td_fpcbam[i](lats[i]) for i in range(3)]
 
-        p5_td = self.td_p5_tran(lats[2])
+        p5_td = self.td_p5_tran(lats[2])                                   # 20×20
         p5_up    = F.interpolate(p5_td, size=lats[1].shape[-2:], mode='nearest')
         p4_fused = self.td_fuse[1](torch.cat([lats[1], p5_up], dim=1))
-        p4_td    = self.td_c3[1](p4_fused)
+        p4_td    = self.td_c3[1](p4_fused)                                 # 40×40
         p4_up    = F.interpolate(p4_td, size=lats[0].shape[-2:], mode='nearest')
         p3_fused = self.td_fuse[0](torch.cat([lats[0], p4_up], dim=1))
-        d1       = self.td_c3[0](p3_fused)
-
-        p5_td_10 = F.avg_pool2d(p5_td, kernel_size=2, stride=2)
-        p5_td_5  = F.avg_pool2d(p5_td_10, kernel_size=2, stride=2)
+        d1       = self.d1_tran(self.td_c3[0](p3_fused))                   # 80×80
 
         d1_down = self.bu_convs[0](d1)
         bu1     = self.bu_fuse[0](torch.cat([p4_td, d1_down], dim=1))
-        bu1     = self.bu_tran[0](bu1)
-        d2      = self.bu_fpcbam[0](bu1)
+        d2      = self.bu_fpcbam[0](self.bu_tran[0](bu1))                  # 40×40
 
         d2_down = self.bu_convs[1](d2)
-        bu2     = self.bu_fuse[1](torch.cat([p5_td_10, d2_down], dim=1))
-        bu2     = self.bu_tran[1](bu2)
-        d3      = self.bu_fpcbam[1](bu2)
+        bu2     = self.bu_fuse[1](torch.cat([p5_td, d2_down], dim=1))
+        d3      = self.bu_fpcbam[1](self.bu_tran[1](bu2))                  # 20×20
 
         d3_down = self.bu_convs[2](d3)
-        bu3     = self.bu_fuse[2](torch.cat([p5_td_5, d3_down], dim=1))
-        d4      = self.bu_tran[2](bu3)
+        p6      = F.avg_pool2d(p5_td, kernel_size=2, stride=2)
+        bu3     = self.bu_fuse[2](torch.cat([p6, d3_down], dim=1))
+        d4      = self.bu_tran[2](bu3)                                     # 10×10
 
         return [d1, d2, d3, d4]
 
 
-class PositionalEncoding2D(nn.Module):
-    """Sinusoidal 2D positional encoding."""
-    def __init__(self, channels: int):
-        super().__init__()
-        self.channels = channels
-        inv_freq = 1.0 / (10000 ** (torch.arange(0, channels, 2).float() / channels))
-        self.register_buffer("inv_freq", inv_freq)
+def _sine_embed(xy: torch.Tensor, dim: int) -> torch.Tensor:
+    """Sinusoidal embedding of normalised (x, y) points: (..., 2) → (..., dim)."""
+    n = dim // 4
+    freq = 10000 ** (-torch.arange(n, device=xy.device, dtype=torch.float32) / n)
+    ang = xy.float().unsqueeze(-1) * (2 * math.pi) * freq * 10.0
+    return torch.cat([ang.sin(), ang.cos()], dim=-1).flatten(-2)
 
-    def forward(self, tensor: torch.Tensor) -> torch.Tensor:
-        b, c, h, w = tensor.shape
-        pos_x = torch.arange(w, device=tensor.device).type(self.inv_freq.type())
-        pos_y = torch.arange(h, device=tensor.device).type(self.inv_freq.type())
-        sin_inp_x = torch.einsum("i,j->ij", pos_x, self.inv_freq)
-        sin_inp_y = torch.einsum("i,j->ij", pos_y, self.inv_freq)
-        emb_x = (torch.cat([sin_inp_x.sin(), sin_inp_x.cos()], dim=-1)
-                 .unsqueeze(0).repeat(h, 1, 1))
-        emb_y = (torch.cat([sin_inp_y.sin(), sin_inp_y.cos()], dim=-1)
-                 .unsqueeze(1).repeat(1, w, 1))
-        emb   = (torch.cat([emb_y, emb_x], dim=-1)
-                 .permute(2, 0, 1).unsqueeze(0).repeat(b, 1, 1, 1))
-        return emb
+
+def _anchor_template(num_points: int, half_w: float) -> torch.Tensor:
+    """Horizontal text-shaped polygon around the origin, clockwise from the top-left
+    corner like the ground truth: (num_points, 2)."""
+    half_h = half_w * 0.4
+    top = (num_points + 1) // 2
+    bottom = num_points - top
+    xs_t = torch.linspace(-half_w, half_w, top)
+    xs_b = torch.linspace(half_w, -half_w, bottom)
+    return torch.cat([
+        torch.stack([xs_t, torch.full_like(xs_t, -half_h)], dim=-1),
+        torch.stack([xs_b, torch.full_like(xs_b, half_h)], dim=-1),
+    ])
+
+
+def _mlp(dim: int, out: int) -> nn.Sequential:
+    return nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, out))
 
 
 class TransformerPolygonHead(nn.Module):
-    """DETR-style detection head: encoder + decoder + anchor-relative polygon regression.
+    """Transformer detection head: encoder, query selection, refining decoder.
 
-    Each head produces:
-      - pred_logits: (B, Q, 1)  — binary text/non-text confidence (raw logits)
-      - pred_coords: (B, Q, P, 2) — polygon vertices in [0,1]
-      - ref_centers:  (B, Q, 2)    — reference anchor centres (for matching)
+    1. Every feature cell scores itself as text and proposes a polygon.
+    2. The best `num_queries` cells become the decoder queries.
+    3. Each decoder layer (self-attention + global cross-attention) also samples features
+       at the current polygon's vertices and refines the polygon.
+
+    Small text needs steps 1 and 3: with global attention alone, queries stay a few
+    pixels off, which is enough to miss IoU 0.5 on a 13 px tall word.
+
+    Outputs: pred_logits (B,Q,1), pred_coords (B,Q,P,2) in [0,1], ref_centers (B,Q,2);
+    while training also `aux` (earlier decoder layers) and `proposals` (all cells).
     """
 
-    def __init__(self, in_channels: int, num_queries: int = 25,
+    def __init__(self, in_channels: int, num_queries: int = 64,
                  num_points: int = 6, num_encoder_layers: int = 2,
-                 num_decoder_layers: int = 6, nhead: int = 8,
+                 num_decoder_layers: int = 3, nhead: int = 8,
                  dim_feedforward: int = 1024, dropout: float = 0.1,
-                 conf_bias_init: float = -4.0):
+                 conf_bias_init: float = -4.6, anchor_half_width: float = 0.05,
+                 aux_loss: bool = True):
         super().__init__()
+        C = in_channels
         self.num_queries = num_queries
         self.num_points  = num_points
-        self.in_channels = in_channels
+        self.aux_loss    = aux_loss
 
-        self.pos_enc = PositionalEncoding2D(in_channels // 2)
         self.proj = nn.Sequential(
-            nn.Conv2d(in_channels, in_channels, 3, padding=1, bias=False),
-            nn.GroupNorm(32 if in_channels % 32 == 0 else 1, in_channels),
-            nn.SiLU(inplace=True),
+            nn.Conv2d(C, C, 3, padding=1, bias=False),
+            nn.GroupNorm(32 if C % 32 == 0 else 1, C),
+            nn.SiLU(),
         )
 
-        encoder_layer = nn.TransformerEncoderLayer(
-            d_model=in_channels, nhead=nhead,
-            dim_feedforward=dim_feedforward, dropout=0.0, batch_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_encoder_layers)
+        self.encoder = None
+        if num_encoder_layers > 0:
+            layer = nn.TransformerEncoderLayer(
+                d_model=C, nhead=nhead, dim_feedforward=dim_feedforward,
+                dropout=0.0, batch_first=True, norm_first=True)
+            self.encoder = nn.TransformerEncoder(
+                layer, num_layers=num_encoder_layers, enable_nested_tensor=False)
+        self.memory_norm = nn.LayerNorm(C)
 
-        self.query_embed = nn.Embedding(self.num_queries, in_channels)
+        self.register_buffer("template", _anchor_template(num_points, anchor_half_width),
+                             persistent=False)
+        self.cell_conf = nn.Linear(C, 1)
+        self.cell_poly = _mlp(C, num_points * 2)
 
-        _centers   = torch.rand(self.num_queries, 1, 2)
-        _spread    = (torch.rand(self.num_queries, num_points, 2) - 0.5) * 0.04
-        _ref       = (_centers + _spread).clamp(0.02, 0.98)
-        _ref_logit = torch.log(_ref / (1.0 - _ref))
-        self.ref_points = nn.Parameter(
-            _ref_logit.reshape(self.num_queries, num_points * 2))
+        self.query_in      = nn.Linear(C, C)
+        self.query_pos_mlp = nn.Sequential(nn.Linear(C * 2, C), nn.GELU(), nn.Linear(C, C))
+        self.sample_mlp    = nn.ModuleList([
+            nn.Sequential(nn.Linear(C * (num_points + 1), C), nn.GELU(), nn.Linear(C, C))
+            for _ in range(num_decoder_layers)])
+        self.decoder = nn.ModuleList([
+            nn.TransformerDecoderLayer(
+                d_model=C, nhead=nhead, dim_feedforward=dim_feedforward,
+                dropout=dropout, batch_first=True, norm_first=True)
+            for _ in range(num_decoder_layers)])
+        self.out_norm  = nn.LayerNorm(C)
+        self.poly_head = nn.ModuleList([_mlp(C, num_points * 2) for _ in range(num_decoder_layers)])
+        self.conf_head = nn.ModuleList([nn.Linear(C, 1) for _ in range(num_decoder_layers)])
 
-        decoder_layer = nn.TransformerDecoderLayer(
-            d_model=in_channels, nhead=nhead,
-            dim_feedforward=dim_feedforward, dropout=dropout, batch_first=True,
-        )
-        self.decoder = nn.TransformerDecoder(decoder_layer, num_layers=num_decoder_layers)
+        for poly in [self.cell_poly, *self.poly_head]:
+            nn.init.zeros_(poly[-1].weight)
+            nn.init.zeros_(poly[-1].bias)
+        for conf in [self.cell_conf, *self.conf_head]:
+            nn.init.constant_(conf.bias, conf_bias_init)
 
-        self.poly_head = nn.Sequential(
-            nn.Linear(in_channels, in_channels),
-            nn.GELU(),
-            nn.Linear(in_channels, num_points * 2),
-        )
-        self.conf_head = nn.Linear(in_channels, 1)
-
-        nn.init.zeros_(self.poly_head[-1].weight)
-        nn.init.zeros_(self.poly_head[-1].bias)
-        nn.init.constant_(self.conf_head.bias, conf_bias_init)
-        nn.init.trunc_normal_(self.query_embed.weight, std=0.02)
-        self.query_embed.weight.data.clamp_(-0.06, 0.06)
-        for layer in self.decoder.layers:
-            if hasattr(layer, 'multihead_attn'):
-                nn.init.xavier_uniform_(layer.multihead_attn.in_proj_weight)
-                nn.init.zeros_(layer.multihead_attn.in_proj_bias)
-                nn.init.xavier_uniform_(layer.multihead_attn.out_proj.weight)
-                nn.init.zeros_(layer.multihead_attn.out_proj.bias)
+    def _query_position(self, polys: torch.Tensor) -> torch.Tensor:
+        C = self.query_in.in_features
+        lo, hi = polys.amin(dim=2), polys.amax(dim=2)
+        emb = torch.cat([_sine_embed((lo + hi) / 2, C), _sine_embed(hi - lo, C)], dim=-1)
+        return self.query_pos_mlp(emb)
 
     def forward(self, feat: torch.Tensor) -> dict:
-        B = feat.shape[0]
-        feat_proj = self.proj(feat)
-        pos       = self.pos_enc(feat)
-        feat_flat = feat_proj.flatten(2).transpose(1, 2)
-        pos_flat  = pos.flatten(2).transpose(1, 2)
+        B, C, H, W = feat.shape
+        device = feat.device
+        ys = (torch.arange(H, device=device, dtype=torch.float32) + 0.5) / H
+        xs = (torch.arange(W, device=device, dtype=torch.float32) + 0.5) / W
+        grid = torch.stack(torch.meshgrid(ys, xs, indexing="ij")[::-1], dim=-1).reshape(-1, 2)
 
-        memory = feat_flat + pos_flat
-        memory = self.encoder(memory)
+        fmap = self.proj(feat)
+        memory = fmap.flatten(2).transpose(1, 2) + _sine_embed(grid, C).to(fmap.dtype)
+        if self.encoder is not None:
+            memory = self.encoder(memory)
+        memory = self.memory_norm(memory)
+        fmap = memory.transpose(1, 2).reshape(B, C, H, W)
 
-        tgt   = torch.zeros(B, self.num_queries, self.in_channels, device=feat.device)
-        q_pos = self.query_embed.weight.unsqueeze(0).expand(B, -1, -1)
-        for layer in self.decoder.layers:
-            tgt = layer(tgt + q_pos, memory + pos_flat)
-        out = tgt
+        # 1. proposals from every cell
+        cell_logits = self.cell_conf(memory).float()
+        anchors = (grid[:, None, :] + self.template[None]).clamp(0.005, 0.995)
+        cell_polys = (torch.logit(anchors)[None]
+                      + self.cell_poly(memory).float().view(B, H * W, self.num_points, 2)).sigmoid()
 
-        pred_logits = self.conf_head(out)
-        ref   = self.ref_points.unsqueeze(0).sigmoid()
-        delta = self.poly_head(out) * 0.1
-        pred_coords = (ref + delta).clamp(0.0, 1.0)
-        pred_coords = pred_coords.view(B, self.num_queries, self.num_points, 2)
+        # 2. best cells become queries
+        k = min(self.num_queries, H * W)
+        top = cell_logits.detach()[..., 0].topk(k, dim=1).indices
+        polys = cell_polys.detach().gather(
+            1, top[..., None, None].expand(-1, -1, self.num_points, 2))
+        tgt = self.query_in(memory.detach().gather(1, top[..., None].expand(-1, -1, C)))
 
-        ref_xy = (self.ref_points.sigmoid()
-                  .view(self.num_queries, self.num_points, 2).mean(dim=1))
+        # 3. iterative refinement
+        layers = []
+        for layer, sample, poly_head, conf_head in zip(
+                self.decoder, self.sample_mlp, self.poly_head, self.conf_head):
+            points = torch.cat([polys, polys.mean(dim=2, keepdim=True)], dim=2)
+            local = F.grid_sample(fmap.float(), points * 2 - 1, align_corners=False,
+                                  padding_mode="border")                    # B,C,Q,P+1
+            local = local.permute(0, 2, 3, 1).flatten(2)
+            tgt = layer(tgt + self._query_position(polys) + sample(local), memory)
+            hidden = self.out_norm(tgt)
+            new_polys = (torch.logit(polys, eps=1e-4)
+                         + poly_head(hidden).float().view(B, k, self.num_points, 2)).sigmoid()
+            layers.append({"pred_logits": conf_head(hidden).float(), "pred_coords": new_polys})
+            polys = new_polys.detach()
 
-        return {
-            "pred_logits": pred_logits,
-            "pred_coords": pred_coords,
-            "ref_centers": ref_xy.unsqueeze(0).expand(B, -1, -1),
-        }
+        out = dict(layers[-1])
+        out["ref_centers"] = polys.mean(dim=2)
+        if self.training:
+            out["proposals"] = {"pred_logits": cell_logits, "pred_coords": cell_polys}
+            out["aux"] = layers[:-1] if self.aux_loss else []
+        return out
 
 
 class FullModel(nn.Module):
-    """DIPCYT-X40s: backbone → PANet (4 levels) → 4 TransformerPolygonHeads."""
+    """DIPCYT-X40s: backbone → PANet (4 levels) → 4 TransformerPolygonHeads.
 
-    def __init__(self, cfg: ModelConfig):
+    Expects ImageNet-normalised input; the pretrained YOLOv5 backbone is fed [0, 1] RGB,
+    which is what its weights were trained on."""
+
+    ANCHOR_HALF_WIDTHS = (0.03, 0.06, 0.11, 0.22)
+
+    def __init__(self, cfg: ModelConfig, load_pretrained: bool = True):
         super().__init__()
         self.cfg = cfg
 
-        self.backbone = TPHYOLOv5PlusPlus()
-        if cfg.pretrained_backbone:
-            try:
-                from .pretrained import load_yolov5l_backbone_weights
-                load_yolov5l_backbone_weights(
-                    self.backbone,
-                    cache_path=cfg.pretrained_cache_path,
-                )
-            except Exception as e:
-                print(f"  ⚠ Pretrained backbone weight transfer skipped: {e}")
+        self.backbone = TPHYOLOv5PlusPlus(frozen_bn=cfg.pretrained_backbone,
+                                          variant=cfg.backbone_variant)
+        if cfg.pretrained_backbone and load_pretrained:
+            from .pretrained import load_yolov5l_backbone_weights
+            load_yolov5l_backbone_weights(self.backbone, cache_path=cfg.pretrained_cache_path,
+                                          variant=cfg.backbone_variant)
+
+        self.register_buffer("input_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1),
+                             persistent=False)
+        self.register_buffer("input_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1),
+                             persistent=False)
 
         self.fpn = PANet(
-            in_channels_list=[256, 512, 512],
+            in_channels_list=self.backbone.out_channels,
             out_channels=cfg.fpn_out_channels,
             fpcbam_reduction=cfg.fpcbam_reduction_ratio,
         )
@@ -621,31 +678,37 @@ class FullModel(nn.Module):
                 dim_feedforward=cfg.head_dim_feedforward,
                 dropout=cfg.head_dropout,
                 conf_bias_init=cfg.conf_bias_init,
+                anchor_half_width=self.ANCHOR_HALF_WIDTHS[i],
+                aux_loss=cfg.aux_loss,
             )
             for i in range(4)
         ])
 
     def forward(self, x: torch.Tensor) -> dict:
+        if x.shape[-1] % 64 or x.shape[-2] % 64:
+            raise ValueError(f"Image size must be a multiple of 64, got {tuple(x.shape[-2:])}")
+        if self.cfg.pretrained_backbone:
+            x = x * self.input_std + self.input_mean
         p3, p4, p5 = self.backbone(x)
         fpn_out = self.fpn([p3, p4, p5])
 
-        logits_list, coords_list, ref_list = [], [], []
-        for i, head in enumerate(self.heads):
-            out = head(fpn_out[i])
-            logits_list.append(out["pred_logits"])
-            coords_list.append(out["pred_coords"])
-            ref_list.append(out["ref_centers"])
-
-        return {
-            "pred_logits": torch.cat(logits_list, dim=1),
-            "pred_coords": torch.cat(coords_list, dim=1),
-            "ref_centers": torch.cat(ref_list, dim=1),
+        outs = [head(fpn_out[i]) for i, head in enumerate(self.heads)]
+        result = {
+            key: torch.cat([o[key] for o in outs], dim=1)
+            for key in ("pred_logits", "pred_coords", "ref_centers")
         }
-
-    def enable_gradient_checkpointing(self, enable: bool = True) -> None:
-        """Enables/disables gradient checkpointing for VRAM-constrained training."""
-        self.cfg.enable_gradient_checkpointing = enable
-        print(f"  [FullModel] Gradient checkpointing: {'ENABLED' if enable else 'DISABLED'}")
+        if "proposals" in outs[0]:
+            result["proposals"] = {key: torch.cat([o["proposals"][key] for o in outs], dim=1)
+                                   for key in ("pred_logits", "pred_coords")}
+            result["proposals"]["head_sizes"] = [o["proposals"]["pred_logits"].shape[1] for o in outs]
+        result["head_sizes"] = [o["pred_logits"].shape[1] for o in outs]
+        if "aux" in outs[0]:
+            result["aux"] = [
+                {key: torch.cat([o["aux"][l][key] for o in outs], dim=1)
+                 for key in ("pred_logits", "pred_coords")}
+                for l in range(len(outs[0]["aux"]))
+            ]
+        return result
 
     def freeze_backbone(self) -> None:
         for p in self.backbone.parameters():

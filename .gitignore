@@ -27,7 +27,7 @@ train2014.zip
 cocotext.v2.json
 cocotext.v2.json.zip
 cocotext.v2.zip
-cocotext_compact.pkl
+cocotext_compact*.pkl
 *.pdf
 
 # Model weights and generated checkpoints
