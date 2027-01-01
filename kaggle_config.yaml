@@ -27,6 +27,7 @@ loss:
   lambda_shape: 0.5
   focal_alpha: 0.25
   focal_gamma: 2.0
+  quality_scores: false
 matcher:
   class_cost_weight: 2.0
   center_cost_weight: 5.0
@@ -36,6 +37,7 @@ matcher:
   - 0.08
   - 0.16
   - 0.3
+  bucket_overlap: 1.0
 hardware:
   auto_probe_vram: false
   vram_safety_margin: 0.2
@@ -64,6 +66,7 @@ train:
   scheduler: cosine
   warmup_steps: 1000
   grad_clip: 0.1
+  ema_decay: 0.0
   backbone_unfreeze_epoch: 0
   checkpoint_dir: /kaggle/working/checkpoints
   save_every_epoch: 1

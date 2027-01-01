@@ -618,7 +618,7 @@ For every later session:
 
 The notebook stops within minutes if the checkpoint is missing or outdated. The log shows the training time left after each epoch. To use only part of the weekly GPU quota, lower `SESSION_HOURS`. The test split is scored once, after the last epoch.
 
-The notebook is generated. After changing `pipeline/` or `kaggle_config.yaml`, rebuild it with:
+`kaggle_train_v2.ipynb` trains version 2 in the same way. Its first session also needs the baseline's `best_model.pth` as an input. It is generated from `pipeline/` and `kaggle_config_v2.yaml`; after changing either, rebuild it with:
 
 ```bash
 python make_kaggle_notebook.py
@@ -688,6 +688,8 @@ python run.py optuna \
 ├── run.py
 ├── kaggle_train.ipynb
 ├── kaggle_config.yaml
+├── kaggle_train_v2.ipynb
+├── kaggle_config_v2.yaml
 ├── make_kaggle_notebook.py
 ├── default_config.yaml
 ├── production_config.yaml
@@ -713,7 +715,7 @@ python run.py optuna \
 | `pipeline/train.py` | Single- and multi-GPU training, AMP, checkpoints, logging |
 | `pipeline/eval.py` | Polygon IoU, instance metrics, raster metrics |
 | `pipeline/config.py` | Typed configuration dataclasses and YAML serialization |
-| `pipeline/pretrained.py` | YOLOv5s backbone weight loading |
+| `pipeline/pretrained.py` | YOLOv5 backbone weight loading |
 | `pipeline/optuna_search.py` | Optuna sampler, pruner, and parameter export |
 | `run.py` | Unified training, evaluation, sweep, and HPO CLI |
 
@@ -735,15 +737,36 @@ This repository contains a complete and runnable software pipeline for the DIPCY
 - Confidence-threshold sweeps
 - Hyperparameter search
 
-### Verification so far
+### Results on COCO-Text
 
-- Backbone features match the original YOLOv5s to within 5e-6, away from image borders.
-- The model reaches F1 0.885 (27 of 30 words) when overfitting eight COCO-Text images, scored on those same images. This shows that the pipeline can learn; it is not a benchmark result.
-- Training, stopping on the time budget, resuming, and evaluation were tested on a small subset with one GPU.
+Baseline model (YOLOv5s backbone, 640 px, 60 epochs, `kaggle_train.ipynb`), with the confidence threshold chosen on validation:
 
-A full COCO-Text training run with the current model has not been completed yet, so no benchmark scores are reported. Checkpoints from earlier versions are not compatible with the current model.
+| Split | Precision | Recall | F1 (IoU 0.5) | Pixel-area F1 |
+|---|---|---|---|---|
+| Validation (2,184 images) | 0.697 | 0.589 | 0.638 | 0.707 |
+| Test (1,077 images) | 0.721 | 0.610 | 0.661 | 0.725 |
 
-The paper reports a pixel-area metric, which is not directly comparable to instance F1 at IoU 0.5. This project reports both.
+The paper reports a pixel-area F1 of 0.92 on COCO-Text. It does not state the training settings or which images form its test split, so the two numbers are not measured on the same images.
+
+### Version 2
+
+Error analysis of the baseline showed three weaknesses: correct polygons with low confidence, loosely fitting polygons, and missed words under 10 pixels tall. Version 2 (`kaggle_config_v2.yaml`, `kaggle_train_v2.ipynb`) addresses them:
+
+| Change | Setting |
+|---|---|
+| The score is trained to predict the IoU of its polygon (varifocal loss) | `loss.quality_scores` |
+| Text near a size threshold is taught to both neighboring heads; duplicates are removed at inference | `matcher.bucket_overlap` |
+| Validation and `best_model.pth` use averaged weights (EMA) | `train.ema_decay` |
+| Larger backbone: YOLOv5 s, m, or l | `model.backbone_variant` |
+| 768 px input (must be a multiple of 64) | `model.img_size`, `data.img_size` |
+| Training starts from the baseline's weights wherever shapes match | `train.init_from` |
+
+Version 2 has not been trained in full yet. Tests so far:
+
+- **Loss changes:** heads fine-tuned for 400 steps from the baseline and scored on 700 validation images. F1 went from 0.633 (control) to 0.636 with shared size ranges and 0.639 with quality-aware scores as well. The combined gain of 0.005 is within noise (95% interval -0.002 to +0.012).
+- **Resolution:** the baseline, without retraining, goes from 0.653 to 0.661 F1 on 300 validation images when evaluated at 768 px.
+- **Cost:** 1.28 times the training time per image of the baseline, and 1.5 times the memory.
+- **Mechanics:** initialization from the baseline, stopping, resuming with averaged weights, and evaluation were tested on a small subset with one GPU.
 
 The research implementation is still under active development. The repository should therefore be understood as a complete pipeline and implementation foundation, not as a claim that the original paper has been fully reproduced or that all final experiments have been completed.
 
@@ -770,7 +793,8 @@ The main configuration files are:
 
 ```text
 default_config.yaml      local training
-kaggle_config.yaml       Kaggle training
+kaggle_config.yaml       Kaggle training, baseline
+kaggle_config_v2.yaml    Kaggle training, version 2
 ```
 
 ---

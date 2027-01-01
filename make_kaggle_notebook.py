@@ -1,4 +1,4 @@
-"""Builds kaggle_train.ipynb, a self-contained notebook embedding pipeline/ and kaggle_config.yaml.
+"""Builds kaggle_train_v2.ipynb, a self-contained notebook embedding pipeline/ and kaggle_config_v2.yaml.
 
 Run after changing the pipeline:  python make_kaggle_notebook.py
 """
@@ -23,7 +23,10 @@ def code(text):
 
 
 md("""
-# DIPCYT-X40s: COCO-Text training
+# DIPCYT-X40s v2: COCO-Text training
+
+Improved model: YOLOv5m backbone, 768 px input, IoU-aware scores, text near a size threshold
+shared by neighbouring heads, averaged weights. It starts from the finished baseline model.
 
 Kaggle stops a session after 12 hours, so training is split into several sessions.
 
@@ -32,7 +35,7 @@ added as input, then **Save Version → Save & Run All**.
 
 | | Session 1 | Every later session |
 |---|---|---|
-| Extra input | none | output of the previous version of this notebook |
+| Extra input | the baseline's `best_model.pth` (output of the finished baseline notebook, or a dataset) | output of the previous version of **this** notebook |
 | `CONTINUE_FROM_EPOCH` | `1` | the number printed at the end of the previous session |
 
 If the previous output is already attached, update it to its newest version. The notebook stops
@@ -58,7 +61,7 @@ os.makedirs("/kaggle/working/dipcyt/pipeline", exist_ok=True)
 md("## Pipeline source")
 for path in sorted((ROOT / "pipeline").glob("*.py")):
     code(f"%%writefile pipeline/{path.name}\n" + path.read_text(encoding="utf-8"))
-code("%%writefile kaggle_config.yaml\n" + (ROOT / "kaggle_config.yaml").read_text(encoding="utf-8"))
+code("%%writefile kaggle_config.yaml\n" + (ROOT / "kaggle_config_v2.yaml").read_text(encoding="utf-8"))
 
 md("## Data")
 code("""
@@ -86,7 +89,7 @@ print("images:", IMG_DIR, "| GPUs:", NUM_GPUS)
 md("## Checkpoint from the previous session")
 code("""
 from pipeline.config import Config
-from pipeline.train import _find_resume_checkpoint, checkpoint_epoch
+from pipeline.train import _find_resume_checkpoint, _run_name, checkpoint_epoch
 
 resume = _find_resume_checkpoint(Config.from_yaml("kaggle_run.yaml"))
 epochs_before = checkpoint_epoch(resume) if resume else 0
@@ -94,6 +97,15 @@ print(f"checkpoint: {resume} | completed epochs: {epochs_before}")
 assert epochs_before + 1 == CONTINUE_FROM_EPOCH, (
     f"Found {epochs_before} completed epochs, but CONTINUE_FROM_EPOCH = {CONTINUE_FROM_EPOCH}. "
     "Attach the newest output of the previous session, or correct the number.")
+
+if CONTINUE_FROM_EPOCH == 1:
+    baselines = [p for p in glob.glob("/kaggle/input/**/best_model.pth", recursive=True)
+                 if _run_name(p) != cfg["train"]["run_name"]]
+    assert baselines, "best_model.pth of the baseline not found: add it as an input"
+    score = lambda p: torch.load(p, map_location="cpu", weights_only=False, mmap=True)["metric"]
+    cfg["train"]["init_from"] = max(baselines, key=score)
+    yaml.safe_dump(cfg, open("kaggle_run.yaml", "w"), sort_keys=False)
+    print(f"starting from {cfg['train']['init_from']} (val F1 {score(cfg['train']['init_from']):.4f})")
 """)
 
 md("""
@@ -109,7 +121,7 @@ if RUN_PREFLIGHT:
 
     pre = Config.from_yaml("kaggle_run.yaml")
     pre.hardware.micro_batch_size = 4
-    pre.train.proxy_num_images, pre.train.proxy_num_iters, pre.train.proxy_log_every = 8, 600, 100
+    pre.train.proxy_num_images, pre.train.proxy_num_iters, pre.train.proxy_log_every = 8, 400, 100
     pre.train.warmup_steps = 50
     f1 = run_proxy_trial(pre)
     gc.collect(); torch.cuda.empty_cache()
@@ -160,7 +172,7 @@ plt.show()
 code("""
 from pipeline.model import FullModel
 from pipeline.dataset import build_loaders
-from pipeline.eval import evaluate_model
+from pipeline.eval import evaluate_model, suppress_duplicates
 
 run_cfg = Config.from_yaml("kaggle_run.yaml")
 ckpt = torch.load("/kaggle/working/checkpoints/best_model.pth", map_location="cpu", weights_only=False)
@@ -186,11 +198,14 @@ for ax, i in zip(axes.flat, range(0, 60, 10)):
     x, t = val_loader.dataset[i]
     with torch.no_grad():
         out = model(x[None].cuda())
-    keep = out["pred_logits"][0, :, 0].sigmoid() > ckpt["threshold"]
+    scores = out["pred_logits"][0, :, 0].sigmoid().cpu().numpy()
+    polygons = out["pred_coords"][0].cpu().numpy()
+    polygons = polygons[scores > ckpt["threshold"]]
+    polygons = polygons[suppress_duplicates(scores[scores > ckpt["threshold"]], polygons)]
     img = ((x * IMAGENET_STD + IMAGENET_MEAN).clamp(0, 1).permute(1, 2, 0).numpy() * 255).astype(np.uint8).copy()
-    for polys, colour in ((t["polygons"][t["valid_mask"]], (0, 255, 0)),
-                          (out["pred_coords"][0][keep].cpu(), (255, 0, 0))):
-        for p in polys.numpy():
+    for polys, colour in ((t["polygons"][t["valid_mask"]].numpy(), (0, 255, 0)),
+                          (polygons, (255, 0, 0))):
+        for p in polys:
             cv2.polylines(img, [(p * run_cfg.model.img_size).astype(np.int32)], True, colour, 2)
     ax.imshow(img); ax.axis("off")
 plt.suptitle("validation images: green = ground truth, red = prediction"); plt.tight_layout(); plt.show()
@@ -206,5 +221,5 @@ notebook = {
     "nbformat": 4,
     "nbformat_minor": 4,
 }
-(ROOT / "kaggle_train.ipynb").write_text(json.dumps(notebook, indent=1), encoding="utf-8")
-print(f"Wrote kaggle_train.ipynb ({len(cells)} cells)")
+(ROOT / "kaggle_train_v2.ipynb").write_text(json.dumps(notebook, indent=1), encoding="utf-8")
+print(f"Wrote kaggle_train_v2.ipynb ({len(cells)} cells)")

@@ -168,7 +168,7 @@ class TransformerEncoderBlock(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         n           = self.norm1(x)
-        attn_out, _ = self.attn(n, n, n)
+        attn_out, _ = self.attn(n, n, n, need_weights=False)
         x           = x + attn_out
         x           = x + self.ff(self.norm2(x))
         return x
@@ -198,33 +198,40 @@ class C3TR(nn.Module):
         return x + self.gamma * self.cv3(torch.cat([y1, y2], dim=1))
 
 
+# YOLOv5 size -> (width of the stem, bottlenecks in the four C3 stages)
+BACKBONE_VARIANTS = {"s": (32, (1, 2, 3, 1)), "m": (48, (2, 4, 6, 2)), "l": (64, (3, 6, 9, 3))}
+
+
 class TPHYOLOv5PlusPlus(nn.Module):
-    """YOLOv5s backbone (Focus stem, PartialConv in the first two downsampling layers)
-    plus a transformer block. Outputs P3 (128, 80×80), P4 (256, 40×40), P5 (512, 20×20)."""
-    def __init__(self, frozen_bn: bool = False):
+    """YOLOv5 backbone (Focus stem, PartialConv in the first two downsampling layers)
+    plus a transformer block. Outputs P3, P4, P5 at strides 8, 16, 32 with 4w, 8w, 16w
+    channels, where w is the stem width of the chosen variant."""
+    def __init__(self, frozen_bn: bool = False, variant: str = "s"):
         super().__init__()
+        if variant not in BACKBONE_VARIANTS:
+            raise ValueError(f"backbone_variant must be one of {list(BACKBONE_VARIANTS)}, got {variant!r}")
         fb = frozen_bn
-        self.focus  = Focus(3, 32, frozen_bn=fb)
-        self.pconv1 = PConvBlock(32,  64,  k=3, s=2, p=1, frozen_bn=fb)
-        self.c3_1   = C3Block(64,  64,  num_blocks=1, frozen_bn=fb)
-        self.pconv2 = PConvBlock(64,  128, k=3, s=2, p=1, frozen_bn=fb)
-        self.c3_2   = C3Block(128, 128, num_blocks=2, frozen_bn=fb)
-        self.conv1  = StdConvBlock(128, 256, k=3, s=2, p=1, frozen_bn=fb)
-        self.c3_3   = C3Block(256, 256, num_blocks=3, frozen_bn=fb)
-        self.conv2  = StdConvBlock(256, 512, k=3, s=2, p=1, frozen_bn=fb)
-        self.c3_4   = C3Block(512, 512, num_blocks=1, frozen_bn=fb)
-        self.sppf   = SPPF(512, 512, k=5, frozen_bn=fb)
-        self.c3tr   = C3TR(512, 512, num_heads=8, num_layers=3)
+        w, n = BACKBONE_VARIANTS[variant]
+        self.out_channels = [4 * w, 8 * w, 16 * w]
+        self.focus  = Focus(3, w, frozen_bn=fb)
+        self.pconv1 = PConvBlock(w, 2 * w, k=3, s=2, p=1, frozen_bn=fb)
+        self.c3_1   = C3Block(2 * w, 2 * w, num_blocks=n[0], frozen_bn=fb)
+        self.pconv2 = PConvBlock(2 * w, 4 * w, k=3, s=2, p=1, frozen_bn=fb)
+        self.c3_2   = C3Block(4 * w, 4 * w, num_blocks=n[1], frozen_bn=fb)
+        self.conv1  = StdConvBlock(4 * w, 8 * w, k=3, s=2, p=1, frozen_bn=fb)
+        self.c3_3   = C3Block(8 * w, 8 * w, num_blocks=n[2], frozen_bn=fb)
+        self.conv2  = StdConvBlock(8 * w, 16 * w, k=3, s=2, p=1, frozen_bn=fb)
+        self.c3_4   = C3Block(16 * w, 16 * w, num_blocks=n[3], frozen_bn=fb)
+        self.sppf   = SPPF(16 * w, 16 * w, k=5, frozen_bn=fb)
+        self.c3tr   = C3TR(16 * w, 16 * w, num_heads=8, num_layers=3)
 
     def forward(self, x: torch.Tensor):
-        x  = self.focus(x)       # [B,  32, 320, 320]
-        x  = self.pconv1(x)      # [B,  64, 160, 160]
-        x  = self.c3_1(x)        # [B,  64, 160, 160]
-        x  = self.pconv2(x)      # [B, 128,  80,  80]
-        p3 = self.c3_2(x)        # [B, 128,  80,  80]  → stride 8
-        p4 = self.c3_3(self.conv1(p3))                  # [B, 256, 40, 40] → stride 16
-        x  = self.sppf(self.c3_4(self.conv2(p4)))       # [B, 512, 20, 20]
-        p5 = self.c3tr(x)                               # → stride 32
+        x  = self.pconv1(self.focus(x))                 # stride 4
+        x  = self.pconv2(self.c3_1(x))
+        p3 = self.c3_2(x)                               # stride 8
+        p4 = self.c3_3(self.conv1(p3))                  # stride 16
+        x  = self.sppf(self.c3_4(self.conv2(p4)))
+        p5 = self.c3tr(x)                               # stride 32
         return p3, p4, p5
 
 
@@ -325,7 +332,6 @@ class WindowAttention(nn.Module):
     def __init__(self, dim: int, window_size: int, num_heads: int):
         super().__init__()
         self.num_heads = num_heads
-        self.scale = (dim // num_heads) ** -0.5
         self.relative_position_bias_table = nn.Parameter(
             torch.zeros((2 * window_size - 1) ** 2, num_heads))
         ch = torch.arange(window_size)
@@ -346,17 +352,12 @@ class WindowAttention(nn.Module):
         qkv = (self.qkv(x).reshape(B_, N, 3, self.num_heads, C // self.num_heads)
                .permute(2, 0, 3, 1, 4))
         q, k, v = qkv[0], qkv[1], qkv[2]
-        attn = (q * self.scale) @ k.transpose(-2, -1)
         bias = (self.relative_position_bias_table[self.rpi.view(-1)]
-                .view(N, N, -1).permute(2, 0, 1))
-        attn = attn + bias.unsqueeze(0)
+                .view(N, N, -1).permute(2, 0, 1)).unsqueeze(0)
         if mask is not None:
-            nW   = mask.shape[0]
-            attn = (attn.view(B_ // nW, nW, self.num_heads, N, N)
-                    + mask.unsqueeze(1).unsqueeze(0))
-            attn = attn.view(-1, self.num_heads, N, N)
-        attn = attn.softmax(dim=-1)
-        x = (attn @ v).transpose(1, 2).reshape(B_, N, C)
+            bias = (bias + mask.unsqueeze(1)).repeat(B_ // mask.shape[0], 1, 1, 1)
+        x = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
+        x = x.transpose(1, 2).reshape(B_, N, C)
         return self.proj(x)
 
 
@@ -649,10 +650,12 @@ class FullModel(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-        self.backbone = TPHYOLOv5PlusPlus(frozen_bn=cfg.pretrained_backbone)
+        self.backbone = TPHYOLOv5PlusPlus(frozen_bn=cfg.pretrained_backbone,
+                                          variant=cfg.backbone_variant)
         if cfg.pretrained_backbone and load_pretrained:
             from .pretrained import load_yolov5l_backbone_weights
-            load_yolov5l_backbone_weights(self.backbone, cache_path=cfg.pretrained_cache_path)
+            load_yolov5l_backbone_weights(self.backbone, cache_path=cfg.pretrained_cache_path,
+                                          variant=cfg.backbone_variant)
 
         self.register_buffer("input_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1),
                              persistent=False)
@@ -660,7 +663,7 @@ class FullModel(nn.Module):
                              persistent=False)
 
         self.fpn = PANet(
-            in_channels_list=[128, 256, 512],
+            in_channels_list=self.backbone.out_channels,
             out_channels=cfg.fpn_out_channels,
             fpcbam_reduction=cfg.fpcbam_reduction_ratio,
         )
@@ -682,6 +685,8 @@ class FullModel(nn.Module):
         ])
 
     def forward(self, x: torch.Tensor) -> dict:
+        if x.shape[-1] % 64 or x.shape[-2] % 64:
+            raise ValueError(f"Image size must be a multiple of 64, got {tuple(x.shape[-2:])}")
         if self.cfg.pretrained_backbone:
             x = x * self.input_std + self.input_mean
         p3, p4, p5 = self.backbone(x)

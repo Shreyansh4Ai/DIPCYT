@@ -20,6 +20,7 @@ class ModelConfig:
     num_queries: int = 64
     num_points: int = 6
     fpn_out_channels: int = 256
+    backbone_variant: str = "s"     # YOLOv5 size: s, m or l
     pretrained_backbone: bool = True
     pretrained_cache_path: str = "yolov5s.pt"
     head_encoder_layers: List[int] = field(default_factory=lambda: [0, 1, 2, 2])
@@ -42,6 +43,8 @@ class LossConfig:
     lambda_shape: float = 0.5
     focal_alpha: float = 0.25
     focal_gamma: float = 2.0
+    quality_scores: bool = True     # train the score to predict the polygon's IoU
+    quality_alpha: float = 0.75     # weight of negatives when quality_scores is on
 
 
 @dataclass
@@ -53,6 +56,7 @@ class MatcherConfig:
     bucket_thresholds: List[float] = field(
         default_factory=lambda: [0.08, 0.16, 0.30]
     )
+    bucket_overlap: float = 1.25    # text within this factor of a threshold is taught to both heads
 
 @dataclass
 class HardwareConfig:
@@ -80,11 +84,14 @@ class TrainConfig:
     backbone_lr_mult: float = 0.1
     max_hours: float = 0.0          # 0 = no wall-clock limit
     resume_search_dir: str = ""     # searched for last.pth when --resume auto
+    run_name: str = ""              # --resume auto only accepts checkpoints of the same run
     weight_decay: float = 1e-4
     sgd_momentum: float = 0.9
     scheduler: str = "cosine"
     warmup_steps: int = 1000
     grad_clip: float = 0.1
+    ema_decay: float = 0.9998       # averaged weights for validation and best_model; 0 = off
+    init_from: str = ""             # checkpoint whose matching tensors initialise a new run
     backbone_unfreeze_epoch: int = 0
     checkpoint_dir: str = "checkpoints"
     save_every_epoch: int = 1
@@ -101,7 +108,7 @@ class DataConfig:
     max_targets: int = 128
     img_size: int = 640
     min_poly_area: float = 1e-6
-    min_box_pixels: int = 8
+    min_box_pixels: float = 8       # in pixels of the resized image
     augment: bool = True
     scale_range_lo: float = 0.5
     scale_range_hi: float = 2.0

@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Tuple, Any
 
 import cv2
 import numpy as np
+import shapely
 import torch
 import torch.nn as nn
 from shapely.geometry import Polygon as ShapelyPoly, MultiPoint
@@ -192,10 +193,31 @@ def evaluate_area_metric(
     }
 
 
+def suppress_duplicates(scores: np.ndarray, polys: np.ndarray, iou: float = 0.5) -> np.ndarray:
+    """Polygon NMS. Returns the indices to keep, best score first. Needed because text near
+    a size threshold is detected by two heads."""
+    order = np.argsort(-scores)
+    if len(order) < 2:
+        return order
+    hulls = shapely.convex_hull(shapely.multipoints(polys[order].astype(np.float64)))
+    areas = shapely.area(hulls)
+    i, j = shapely.STRtree(hulls).query(hulls, predicate="intersects")
+    pair = i < j                                   # i has the higher score
+    i, j = i[pair], j[pair]
+    inter = shapely.area(shapely.intersection(hulls[i], hulls[j]))
+    overlap = inter / (areas[i] + areas[j] - inter).clip(min=1e-12) > iou
+    removed = np.zeros(len(order), dtype=bool)
+    for a, b in sorted(zip(i[overlap].tolist(), j[overlap].tolist())):
+        if not removed[a]:
+            removed[b] = True
+    return order[~removed]
+
+
 @torch.no_grad()
 def _collect_predictions(model: nn.Module, loader: Any, device: torch.device,
                          min_score: float) -> list:
-    """Runs inference once. Returns (scores, polygons, gts, ignores) per image."""
+    """Runs inference once. Returns (scores, polygons, gts, ignores) per image, with
+    duplicate polygons removed."""
     model.eval()
     use_amp = device.type == "cuda"
     cached = []
@@ -207,7 +229,8 @@ def _collect_predictions(model: nn.Module, loader: Any, device: torch.device,
         coords = outputs["pred_coords"].float().cpu().numpy()
 
         for b, t in enumerate(targets):
-            keep = scores[b] > min_score
+            keep = np.nonzero(scores[b] > min_score)[0]
+            keep = keep[suppress_duplicates(scores[b][keep], coords[b][keep])]
             gts = t["polygons"][t["valid_mask"]].numpy()
             ignores = (t["ignore_polygons"][t["ignore_mask"]].numpy()
                        if "ignore_mask" in t else gts[:0])

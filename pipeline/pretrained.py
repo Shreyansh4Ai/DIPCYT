@@ -1,7 +1,7 @@
 """
 DIPCYT-X40s — Pretrained Weight Transfer
 =========================================
-Loads the complete YOLOv5s (COCO) backbone, layers 0-9, into TPHYOLOv5PlusPlus,
+Loads the complete YOLOv5 s/m/l (COCO) backbone, layers 0-9, into TPHYOLOv5PlusPlus,
 including BatchNorm running statistics. Only the added transformer block (C3TR)
 starts from random weights. Any mismatch raises: a silently random backbone is
 much worse than a failed start.
@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from .model import TPHYOLOv5PlusPlus
 
 
-_URL = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5s.pt"
+_URL = "https://github.com/ultralytics/yolov5/releases/download/v7.0/yolov5{variant}.pt"
 
 _LAYERS = {
     "focus.conv": "model.0",
@@ -37,12 +37,12 @@ _LAYERS = {
 }
 
 
-def _load_yolov5_state_dict(cache_path: Path) -> dict:
+def _load_yolov5_state_dict(cache_path: Path, variant: str) -> dict:
     if not cache_path.exists():
-        print(f"  Downloading yolov5s.pt -> {cache_path} ...")
+        print(f"  Downloading yolov5{variant}.pt -> {cache_path} ...")
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_suffix(f".part{id(cache_path)}")
-        urllib.request.urlretrieve(_URL, tmp)
+        urllib.request.urlretrieve(_URL.format(variant=variant), tmp)
         tmp.replace(cache_path)
 
     # The checkpoint is a pickled model object. Stand-in Module classes are enough to
@@ -78,10 +78,11 @@ def load_yolov5l_backbone_weights(
     backbone: "TPHYOLOv5PlusPlus",
     cache_path: str | Path = "yolov5s.pt",
     verbose: bool = False,
+    variant: str = "s",
 ) -> Dict[str, int]:
-    """Copies YOLOv5s backbone weights into `backbone` (built with frozen_bn=True).
-    The historical name is kept for callers; the weights are YOLOv5s."""
-    source = _load_yolov5_state_dict(Path(cache_path))
+    """Copies YOLOv5 backbone weights into `backbone` (built with frozen_bn=True).
+    The historical name is kept for callers; `variant` selects the size."""
+    source = _load_yolov5_state_dict(Path(cache_path), variant)
     target = backbone.state_dict()
     loaded = 0
 
@@ -92,7 +93,7 @@ def load_yolov5l_backbone_weights(
                 rest = rest.replace("blocks.", "m.").replace("norm.", "bn.")
                 src_key = f"{theirs}.{rest}"
                 if src_key not in source:
-                    raise KeyError(f"YOLOv5s has no {src_key!r} (needed for {key!r})")
+                    raise KeyError(f"YOLOv5{variant} has no {src_key!r} (needed for {key!r})")
                 weight = source[src_key]
                 if key == "focus.conv.conv.weight":
                     weight = _stem_to_focus(weight)
@@ -109,6 +110,6 @@ def load_yolov5l_backbone_weights(
     backbone.load_state_dict(target)
     total = sum(v.numel() for v in target.values())
     random_ = sum(v.numel() for k, v in target.items() if k.startswith("c3tr."))
-    print(f"  [OK] Pretrained YOLOv5s backbone: {loaded} tensors loaded "
+    print(f"  [OK] Pretrained YOLOv5{variant} backbone: {loaded} tensors loaded "
           f"({total - random_:,} values); C3TR ({random_:,}) is new")
     return {"loaded": loaded, "new_values": random_}

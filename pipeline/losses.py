@@ -5,8 +5,12 @@ Implements 4-head size-bucketed Hungarian assignment and composite loss:
   L = λ_coord * L_coord + λ_giou * L_giou + λ_conf * L_focal + λ_shape * L_shape
 
 Details:
-  - Size-bucketed matching routes GT to the scale-specialised heads (D1-D4).
-  - Focal loss normalised by the number of matched instances (DETR convention).
+  - Size-bucketed matching routes GT to the scale-specialised heads (D1-D4). Text close to
+    a size threshold is taught to both neighbouring heads, so neither learns to reject it;
+    the resulting duplicates are removed at inference (eval.suppress_duplicates).
+  - Scores are trained to predict the IoU of their polygon (varifocal loss), or plain
+    text/no-text focal loss with quality_scores=False.
+  - Normalised by the number of matched instances (DETR convention).
   - Queries falling in ignore regions are not penalised.
   - Differentiable convexity penalty against self-intersecting polygons.
 """
@@ -15,6 +19,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple, Any
 
+import shapely
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -114,6 +119,17 @@ def _in_ignore_region(pred_boxes: torch.Tensor, ignore_boxes: torch.Tensor,
     return (inter / area[:, None].clamp(min=1e-8)).amax(dim=1) > threshold
 
 
+@torch.no_grad()
+def _matched_iou(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
+    """IoU of the convex hulls of matched polygon pairs: (N, P, 2) x 2 -> (N,)."""
+    a = shapely.convex_hull(shapely.multipoints(pred.double().cpu().numpy()))
+    b = shapely.convex_hull(shapely.multipoints(gt.double().cpu().numpy()))
+    inter = shapely.area(shapely.intersection(a, b))
+    union = shapely.area(a) + shapely.area(b) - inter
+    return torch.as_tensor(inter / union.clip(min=1e-12), dtype=pred.dtype,
+                           device=pred.device).clamp(0.0, 1.0)
+
+
 class PolygonHungarianLoss(nn.Module):
     """
     Set-prediction loss for 4 multi-scale polygon heads (D1-D4). Ground truth is routed
@@ -135,12 +151,15 @@ class PolygonHungarianLoss(nn.Module):
         self.lambda_shape = loss_cfg.lambda_shape
         self.focal_alpha  = loss_cfg.focal_alpha
         self.focal_gamma  = loss_cfg.focal_gamma
+        self.quality_scores = loss_cfg.quality_scores
+        self.quality_alpha  = loss_cfg.quality_alpha
 
         self.class_cost_weight  = matcher_cfg.class_cost_weight
         self.center_cost_weight = matcher_cfg.center_cost_weight
         self.size_cost_weight   = matcher_cfg.size_cost_weight
         self.giou_cost_weight   = matcher_cfg.giou_cost_weight
         self.bucket_thresholds  = matcher_cfg.bucket_thresholds
+        self.bucket_overlap     = matcher_cfg.bucket_overlap
 
         self.reset_log()
 
@@ -163,10 +182,18 @@ class PolygonHungarianLoss(nn.Module):
         alpha_t = self.focal_alpha * targets + (1.0 - self.focal_alpha) * (1.0 - targets)
         return alpha_t * (1.0 - p_t) ** self.focal_gamma * ce
 
+    def _varifocal(self, logits: torch.Tensor, quality: torch.Tensor,
+                   positive: torch.Tensor) -> torch.Tensor:
+        """Positives: cross-entropy towards their IoU. Negatives: focal-weighted."""
+        weight = torch.where(positive, quality.clamp(min=0.1),
+                             self.quality_alpha * logits.detach().sigmoid() ** self.focal_gamma)
+        return weight * F.binary_cross_entropy_with_logits(logits, quality, reduction='none')
+
     @torch.no_grad()
     def _match(self, logits: torch.Tensor, coords: torch.Tensor,
                gt_polys: torch.Tensor, head_sizes: List[int]) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Matches the queries of one image to its GT. Returns (query idx, gt idx)."""
+        """Matches the queries of one image to its GT, separately in every head.
+        Returns (query idx, gt idx); a GT near a size threshold can appear in two heads."""
         gt_boxes = _poly_to_box(gt_polys)
         gt_cxcywh = _box_cxcywh(gt_boxes)
         pred_boxes = _poly_to_box(coords)
@@ -174,7 +201,9 @@ class PolygonHungarianLoss(nn.Module):
 
         size = gt_cxcywh[:, 2:].amax(dim=1)
         thresholds = torch.tensor(self.bucket_thresholds, device=size.device)
-        head_of_gt = torch.bucketize(size, thresholds, right=True)
+        # lowest and highest head responsible for each GT (equal unless near a threshold)
+        low_head  = torch.bucketize(size / self.bucket_overlap, thresholds, right=True)
+        high_head = torch.bucketize(size * self.bucket_overlap, thresholds, right=True)
 
         prob = logits.sigmoid()
         a, g = self.focal_alpha, self.focal_gamma
@@ -186,12 +215,12 @@ class PolygonHungarianLoss(nn.Module):
                 + self.size_cost_weight * torch.cdist(pred_cxcywh[:, 2:], gt_cxcywh[:, 2:], p=1)
                 + self.giou_cost_weight * (1.0 - _pairwise_giou(pred_boxes, gt_boxes)))
         cost = torch.nan_to_num(cost, nan=1e4, posinf=1e4, neginf=-1e4).cpu().numpy()
-        head_of_gt = head_of_gt.cpu().numpy()
+        low_head, high_head = low_head.cpu().numpy(), high_head.cpu().numpy()
 
         rows, cols = [], []
         start = 0
         for head, count in enumerate(head_sizes):
-            gt_idx = (head_of_gt == head).nonzero()[0]
+            gt_idx = ((low_head <= head) & (head <= high_head)).nonzero()[0]
             first, start = start, start + count
             if len(gt_idx) == 0:
                 continue
@@ -211,28 +240,32 @@ class PolygonHungarianLoss(nn.Module):
         for i, (gt_polys, ignore_boxes) in enumerate(batch):
             logits, coords = pred_logits[i, :, 0], pred_coords[i]
             target = torch.zeros_like(logits)
+            positive = torch.zeros_like(logits, dtype=torch.bool)
             counted = torch.ones_like(logits, dtype=torch.bool)
             if len(ignore_boxes):
                 counted = ~_in_ignore_region(_poly_to_box(coords.detach()), ignore_boxes)
 
             if len(gt_polys):
                 q, g = self._match(logits.detach(), coords.detach(), gt_polys, head_sizes)
-                target[q] = 1.0
-                counted[q] = True
                 matched, gts = coords[q], gt_polys[g]
+                target[q] = _matched_iou(matched, gts) if self.quality_scores else 1.0
+                positive[q] = True
+                counted[q] = True
                 num_matched += len(q)
                 coord = coord + (matched - gts).abs().mean(dim=(1, 2)).sum()
                 if len(q):
                     giou = giou + _giou_loss_matched(matched, gts) * len(q)
                     shape = shape + _polygon_shape_penalty(matched) * len(q)
 
-            conf = conf + (self._focal(logits, target) * counted).sum()
+            cls = (self._varifocal(logits, target, positive) if self.quality_scores
+                   else self._focal(logits, target))
+            conf = conf + (cls * counted).sum()
 
             if log:
                 prob = logits.detach().sigmoid()
-                if target.any():
-                    pos_conf.append(prob[target > 0.5].mean().item())
-                neg_conf.append(prob[target < 0.5].mean().item())
+                if positive.any():
+                    pos_conf.append(prob[positive].mean().item())
+                neg_conf.append(prob[~positive].mean().item())
 
         n = max(num_matched, 1)
         total = (self.lambda_coord * coord + self.lambda_giou * giou

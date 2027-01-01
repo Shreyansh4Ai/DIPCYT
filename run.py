@@ -34,6 +34,17 @@ from pipeline.optuna_search import run_optuna_search
 from pipeline.train import train_pipeline, load_checkpoint
 
 
+def _use_checkpoint_model(cfg, path):
+    """Takes architecture and input size from the checkpoint, so that any config with the
+    right data paths can evaluate it."""
+    saved = torch.load(path, map_location="cpu", weights_only=False, mmap=True).get("config", {})
+    if "model" in saved:
+        cache = cfg.model.pretrained_cache_path
+        cfg.model = type(cfg.model)(**{**saved["model"], "pretrained_cache_path": cache})
+        cfg.data.img_size = cfg.model.img_size
+        cfg.data.min_box_pixels = saved["data"]["min_box_pixels"]
+
+
 def main():
     parser = argparse.ArgumentParser(description="DIPCYT-X40s Pipeline Runner")
     subparsers = parser.add_subparsers(dest="command", required=True, help="Command to execute")
@@ -83,7 +94,8 @@ def main():
 
     elif args.command == "eval":
         print(f"Evaluating checkpoint: {args.checkpoint} on {args.split} split...")
-        model = FullModel(cfg.model).to(device)
+        _use_checkpoint_model(cfg, args.checkpoint)
+        model = FullModel(cfg.model, load_pretrained=False).to(device)
         load_checkpoint(model, path=args.checkpoint, device=device)
         _, val_loader, test_loader, _ = build_loaders(cfg)
         loader = val_loader if args.split == "val" else test_loader
@@ -99,7 +111,8 @@ def main():
 
     elif args.command == "sweep":
         print(f"Running confidence threshold sweep on {args.split} split...")
-        model = FullModel(cfg.model).to(device)
+        _use_checkpoint_model(cfg, args.checkpoint)
+        model = FullModel(cfg.model, load_pretrained=False).to(device)
         load_checkpoint(model, path=args.checkpoint, device=device)
         _, val_loader, test_loader, _ = build_loaders(cfg)
         loader = val_loader if args.split == "val" else test_loader

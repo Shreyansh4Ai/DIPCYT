@@ -6,6 +6,7 @@ DIPCYT-X40s — Training Pipeline
   * Warm-up + cosine schedule; lower learning rate for the pretrained backbone.
   * Resumable: last.pth holds the full training state (use --resume auto).
   * Optional wall-clock budget (train.max_hours) for session-limited machines.
+  * Exponential moving average of the weights; a new run can start from an earlier model.
   * Best model selected by validation F1 at its best confidence threshold.
 """
 
@@ -239,6 +240,44 @@ def load_checkpoint(
     return ckpt.get("epoch", 0), ckpt.get("step", 0), ckpt.get("metric", 0.0)
 
 
+class ModelEMA:
+    """Exponential moving average of the weights, used for validation and best_model.pth."""
+    def __init__(self, model: nn.Module, decay: float):
+        self.module = copy.deepcopy(model).eval().requires_grad_(False)
+        self.decay, self.updates = decay, 0
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.updates += 1
+        d = self.decay * (1.0 - math.exp(-self.updates / 2000))   # follow closely at first
+        source = model.state_dict()
+        pairs = [(v, source[k]) for k, v in self.module.state_dict().items()
+                 if v.dtype.is_floating_point]
+        torch._foreach_lerp_([a for a, _ in pairs], [b for _, b in pairs], 1.0 - d)
+
+
+def initialise_from(model: FullModel, path: str | Path, log=print) -> None:
+    """Starts a new run from an earlier model: copies every tensor whose shape still fits.
+    The backbone is only copied if it has the same size."""
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    old_variant = ckpt.get("config", {}).get("model", {}).get("backbone_variant", "s")
+    same_backbone = old_variant == model.cfg.backbone_variant
+    target = model.state_dict()
+    used = {k: v for k, v in ckpt["model_state_dict"].items()
+            if k in target and target[k].shape == v.shape
+            and (same_backbone or not k.startswith("backbone."))}
+    if len(used) < len(target) // 4:
+        raise ValueError(f"{path} does not fit this model: only {len(used)}/{len(target)} tensors match")
+    model.load_state_dict(used, strict=False)
+    log(f"[OK] Initialised {len(used)}/{len(target)} tensors from {path}"
+        + ("" if same_backbone else f" (backbone stays pretrained YOLOv5{model.cfg.backbone_variant})"))
+
+
+def _run_name(path: str | Path) -> str:
+    state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    return state.get("config", {}).get("train", {}).get("run_name", "")
+
+
 def checkpoint_epoch(path: str | Path) -> int:
     """Number of completed epochs in a checkpoint (memory-mapped, so tensors are not read)."""
     return torch.load(path, map_location="cpu", weights_only=False, mmap=True)["epoch"] + 1
@@ -251,7 +290,7 @@ def _find_resume_checkpoint(cfg: Config) -> Optional[Path]:
         return local
     root = cfg.train.resume_search_dir
     if root and Path(root).exists():
-        found = list(Path(root).rglob("last.pth"))
+        found = [p for p in Path(root).rglob("last.pth") if _run_name(p) == cfg.train.run_name]
         if found:
             return max(found, key=checkpoint_epoch)
     return None
@@ -275,6 +314,7 @@ def train_one_epoch(
     logger: PipelineLogger,
     epoch_idx: int = 0,
     accum_steps: int = 1,
+    ema: Optional[ModelEMA] = None,
 ) -> float:
     model.train()
     total_loss, valid_batches, bad_batches = 0.0, 0, 0
@@ -322,6 +362,8 @@ def train_one_epoch(
                 optimizer.step()
             if scheduler is not None and stepped:
                 scheduler.step()
+            if ema is not None and stepped:
+                ema.update(getattr(model, "module", model))
             optimizer.zero_grad(set_to_none=True)
 
         pbar.update(1)
@@ -380,7 +422,10 @@ def train_pipeline(
 
     if world > 1 and not is_main:
         torch.distributed.barrier()          # rank 0 downloads weights / builds caches first
-    model = FullModel(cfg.model, load_pretrained=not resume_path).to(device)
+    model = FullModel(cfg.model, load_pretrained=not resume_path)
+    if cfg.train.init_from and not resume_path:
+        initialise_from(model, cfg.train.init_from, logger.log)
+    model = model.to(device)
     train_loader, val_loader, _, _ = build_loaders(cfg, rank=rank, world_size=world)
     if world > 1 and is_main:
         torch.distributed.barrier()
@@ -404,6 +449,8 @@ def train_pipeline(
     use_amp = cfg.hardware.use_amp and device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda") if use_amp and _amp_dtype(cfg) == torch.float16 else None
 
+    ema = ModelEMA(model, cfg.train.ema_decay) if is_main and cfg.train.ema_decay > 0 else None
+
     start_epoch, best_f1, last_duration = 0, -1.0, 0.0
     if resume_path:
         path = Path(resume_path)
@@ -422,6 +469,9 @@ def train_pipeline(
             train_loader.generator.manual_seed(cfg.train.seed + rank + 1000 * start_epoch)
         best_f1 = state.get("best_f1", state.get("metric", -1.0))
         last_duration = state.get("epoch_seconds", 0.0)
+        if ema is not None:
+            ema.module.load_state_dict(state.get("ema_state_dict") or state["model_state_dict"])
+            ema.updates = state.get("ema_updates", 0)
         previous_best = path.parent / "best_model.pth"
         target = Path(cfg.train.checkpoint_dir) / "best_model.pth"
         if is_main and previous_best.exists() and previous_best.resolve() != target.resolve():
@@ -474,13 +524,14 @@ def train_pipeline(
         epoch_loss = train_one_epoch(
             model=wrapped, loader=train_loader, criterion=criterion, optimizer=optimizer,
             scheduler=scheduler, scaler=scaler, device=device, cfg=cfg, logger=logger,
-            epoch_idx=epoch, accum_steps=accum_steps,
+            epoch_idx=epoch, accum_steps=accum_steps, ema=ema,
         )
         if scheduler_base is not None:
             scheduler.base_lrs = scheduler_base
 
         if is_main:
-            metrics = evaluate_model(model, val_loader, device)
+            eval_model = ema.module if ema is not None else model
+            metrics = evaluate_model(eval_model, val_loader, device)
             f1 = metrics["f1"]
             improved = f1 > best_f1
             best_f1 = max(best_f1, f1)
@@ -511,9 +562,12 @@ def train_pipeline(
             step = (epoch + 1) * steps_per_epoch
             if (epoch + 1) % cfg.train.save_every_epoch == 0:
                 save_checkpoint(model, optimizer, scheduler, scaler, epoch, step, f1,
-                                ckpt_dir / "last.pth", keep_last_k=0, extra=extra)
+                                ckpt_dir / "last.pth", keep_last_k=0, extra={
+                                    **extra,
+                                    "ema_state_dict": ema.module.state_dict() if ema else None,
+                                    "ema_updates": ema.updates if ema else 0})
             if improved:
-                save_checkpoint(model, None, None, None, epoch, step, f1,
+                save_checkpoint(eval_model, None, None, None, epoch, step, f1,
                                 ckpt_dir / "best_model.pth", keep_last_k=0, extra=extra)
                 logger.log(f"  [BEST] saved (val F1 {f1:.4f})")
 
@@ -544,7 +598,10 @@ def run_proxy_trial(
     np.random.seed(cfg.train.seed)
     random.seed(cfg.train.seed)
 
-    model = FullModel(cfg.model).to(device)
+    model = FullModel(cfg.model)
+    if cfg.train.init_from:
+        initialise_from(model, cfg.train.init_from)
+    model = model.to(device)
     criterion = PolygonHungarianLoss(loss_cfg=cfg.loss, matcher_cfg=cfg.matcher)
 
     from .dataset import COCOTextAnnotationStore, COCOTextDataset
